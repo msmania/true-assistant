@@ -13,6 +13,7 @@ import discord
 
 from . import config
 from .agent import Agent
+from .approvals import APPROVAL_TIMEOUT
 from .memory import MemoryStore
 from .sessions import SessionMap
 
@@ -32,6 +33,34 @@ def split_message(text: str, limit: int = DISCORD_LIMIT) -> list[str]:
     if text:
         chunks.append(text)
     return chunks
+
+
+class ApprovalView(discord.ui.View):
+    """Approve / Deny buttons that only an allowed user can press."""
+
+    def __init__(self, allowed_user_ids):
+        super().__init__(timeout=APPROVAL_TIMEOUT)
+        self._allowed = allowed_user_ids
+        self.approved: bool | None = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id in self._allowed
+
+    async def _decide(self, interaction: discord.Interaction, approved: bool):
+        self.approved = approved
+        verdict = "Approved" if approved else "Denied"
+        await interaction.response.edit_message(
+            content=f"{interaction.message.content}\n**{verdict}**", view=None
+        )
+        self.stop()
+
+    @discord.ui.button(label="Approve", style=discord.ButtonStyle.success)
+    async def approve(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._decide(interaction, True)
+
+    @discord.ui.button(label="Deny", style=discord.ButtonStyle.danger)
+    async def deny(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self._decide(interaction, False)
 
 
 class Bot(discord.Client):
@@ -59,6 +88,22 @@ class Bot(discord.Client):
             return await message.create_thread(name=name[:80] or "Conversation")
         return None
 
+    def _approver(self, channel):
+        async def approve(label: str, detail: str) -> bool:
+            view = ApprovalView(self._cfg.allowed_user_ids)
+            shown = detail if len(detail) <= 1500 else detail[:1500] + "\n… (truncated)"
+            shown = shown.replace("```", "'''")
+            message = await channel.send(
+                f"**Approval needed: {label}**\n```\n{shown}\n```", view=view
+            )
+            await view.wait()
+            if view.approved is None:
+                await message.edit(content=f"{message.content}\n**Timed out, not run**", view=None)
+            log.info("approval label=%r approved=%s", label, view.approved)
+            return bool(view.approved)
+
+        return approve
+
     async def on_message(self, message: discord.Message):
         if message.author.bot or message.author.id not in self._cfg.allowed_user_ids:
             return
@@ -78,7 +123,9 @@ class Bot(discord.Client):
         async with self._locks[channel.id]:  # one turn at a time per conversation
             try:
                 async with channel.typing():
-                    reply = await self._agent.ask(prompt, self._sessions.get(channel.id))
+                    reply = await self._agent.ask(
+                        prompt, self._sessions.get(channel.id), self._approver(channel)
+                    )
             except Exception as e:
                 log.exception("agent run failed")
                 await channel.send(f"Something went wrong: `{type(e).__name__}: {e}`"[:DISCORD_LIMIT])

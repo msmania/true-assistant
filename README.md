@@ -7,7 +7,9 @@ A personal agent on the Claude API, reached through a Discord bot.
 - **Conversations:** a DM is one long conversation (`!new` starts a fresh one). In a server, mention the bot to open a thread; the thread is the conversation.
 - **Access:** the bot answers only the Discord user ids in `ALLOWED_USER_IDS`.
 
-Not in v1: scheduled tasks, approval prompts, Google Drive.
+- **Approvals:** `git push` and `gh` commands that write wait for an Approve button in Discord. The list is in `assistant/approvals.py`.
+
+Not yet: scheduled tasks, Google Drive.
 
 ## Layout
 
@@ -16,6 +18,7 @@ Not in v1: scheduled tasks, approval prompts, Google Drive.
 | `assistant/bot.py` | Discord front end and entry point |
 | `assistant/context.md` | Standing instructions loaded into every session; edit this to change how the assistant behaves |
 | `assistant/agent.py` | One agent turn: system prompt, session resume |
+| `assistant/approvals.py` | Which actions wait for approval, and the hook that holds them |
 | `assistant/memory.py` | R2 store and the `memory_*` tools |
 | `assistant/sessions.py` | Channel-to-session map (`sessions.json`) |
 | `assistant/config.py` | Environment variables |

@@ -96,3 +96,53 @@ def test_split_message():
     assert all(len(c) <= 2000 for c in chunks)
     assert "\n".join(chunks) == text
     assert [len(c) for c in split_message("y" * 4500)] == [2000, 2000, 500]
+
+
+@pytest.mark.parametrize("command", [
+    "git push",
+    "git push -u origin feature",
+    "cd repo && git -C . push --force origin main",
+    "gh pr create --draft --title x",
+    "gh pr merge 3 --squash",
+    "gh issue comment 5 -b hi",
+    "gh repo delete msmania/x --yes",
+    "gh api -X POST repos/o/r/issues",
+    "gh api --method=DELETE repos/o/r",
+    "gh api repos/o/r/issues -f title=x",
+    "gh secret set FOO",
+])
+def test_gate_holds_writes(command):
+    from assistant.approvals import gate
+    assert gate("Bash", {"command": command}) is not None
+
+
+@pytest.mark.parametrize("command", [
+    "git status", "git pull", "git fetch origin", "git commit -m 'push it later'",
+    "git clone https://github.com/o/r", "git log --oneline", "git stash",
+    "gh pr list", "gh pr view 3", "gh pr diff 3", "gh issue view 5", "gh repo view",
+    "gh repo clone o/r", "gh api repos/o/r", "gh api -X GET repos/o/r", "gh run view 1 --log",
+    "ls", "pytest -q",
+])
+def test_gate_lets_reads_through(command):
+    from assistant.approvals import gate
+    assert gate("Bash", {"command": command}) is None
+
+
+def test_hook_decisions():
+    from assistant.approvals import build_hooks
+    seen = []
+
+    def hook_for(answer):
+        async def approve(label, detail):
+            seen.append((label, detail))
+            return answer
+        return build_hooks(approve)["PreToolUse"][0].hooks[0]
+
+    push = {"tool_name": "Bash", "tool_input": {"command": "git push"}}
+    out = asyncio.run(hook_for(True)(push, "id", None))
+    assert out["hookSpecificOutput"]["permissionDecision"] == "allow"
+    out = asyncio.run(hook_for(False)(push, "id", None))
+    assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert seen == [("git push", "git push")] * 2
+    assert asyncio.run(hook_for(False)({"tool_name": "Read", "tool_input": {}}, "id", None)) == {}
+    assert len(seen) == 2
