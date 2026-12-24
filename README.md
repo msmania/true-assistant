@@ -53,3 +53,11 @@ To update: pull again, then `sudo docker rm -f assistant` and repeat the `docker
 ```sh
 pip install -e '.[dev]' && pytest
 ```
+
+## License
+
+Required Notice: Copyright msmania (https://github.com/msmania/true-assistant)
+
+Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE.md): you may use, change and share this software for noncommercial purposes only.
+
+The license covers the code in this repository. The published image also contains third-party software under its own terms, including the Claude Agent SDK and the Claude Code program it bundles.
