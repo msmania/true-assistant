@@ -70,6 +70,10 @@ def test_tools():
     assert run(tools["memory_read"]({"path": "a.md"}))["content"][0]["text"] == "hi"
     assert run(tools["memory_read"]({"path": "b.md"}))["is_error"]
     assert run(tools["memory_write"]({"path": "../a.md", "content": "x"}))["is_error"]
+    assert not run(tools["memory_append"]({"path": "a.md", "content": "more"}))["is_error"]
+    assert not run(tools["memory_append"]({"path": "new.md", "content": "first"}))["is_error"]
+    assert store.read("a.md") == "hi\nmore" and store.read("new.md") == "first"
+    store.delete("new.md")
     assert not run(tools["memory_delete"]({"path": "a.md"}))["is_error"]
     assert store.list() == []
 

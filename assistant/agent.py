@@ -3,6 +3,7 @@
 import asyncio
 import logging
 from dataclasses import dataclass
+from pathlib import Path
 
 from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKError, ResultMessage, query
 
@@ -10,29 +11,7 @@ from .memory import INDEX_KEY, MemoryStore, build_server
 
 log = logging.getLogger(__name__)
 
-INSTRUCTIONS = """\
-You are a personal assistant for one person, reached through Discord. Replies
-are shown in Discord, so keep them concise and use plain markdown (no tables).
-
-Your working directory is a persistent workspace: clone repositories and keep
-files there. `git` and `gh` are installed; `gh` is authenticated when GH_TOKEN
-is set.
-
-# Memory
-You have long-term memory shared by every conversation, reached with the
-mcp__memory__ tools. It holds markdown files such as `profile.md`,
-`topics/<subject>.md` and `projects/<name>.md`.
-- `index.md` lists every memory file with a one-line description. Its current
-  content is below. Read a file before answering when its description suggests
-  it holds something the reply needs.
-- Save only what will still matter in a different conversation weeks from now:
-  facts about the person, their preferences, decisions, and the state of
-  ongoing projects. Do not save a summary of the conversation.
-- memory_write replaces the whole file, so read it first and send the complete
-  new content. Update `index.md` whenever you add or remove a file.
-
-# Current index.md
-"""
+CONTEXT = (Path(__file__).parent / "context.md").read_text()
 
 
 @dataclass
@@ -55,7 +34,7 @@ class Agent:
             system_prompt={
                 "type": "preset",
                 "preset": "claude_code",
-                "append": INSTRUCTIONS + (index or "(empty: no memory files yet)"),
+                "append": f"{CONTEXT}\n# Current index.md\n{index or '(empty: no memory files yet)'}",
             },
             mcp_servers={"memory": self._memory_server},
             # v1 has no approval step: the agent may run any tool in its workspace.

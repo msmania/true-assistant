@@ -1,7 +1,7 @@
 """Long-term memory: markdown objects in an S3-compatible bucket (R2).
 
 The bucket is the source of truth; nothing is cached locally. The agent
-reaches it through the four tools built by `build_server`.
+reaches it through the tools built by `build_server`.
 """
 
 import asyncio
@@ -64,6 +64,10 @@ class MemoryStore:
             ContentType="text/markdown; charset=utf-8",
         )
 
+    def append(self, key: str, content: str) -> None:
+        old = self.read(key)
+        self.write(key, content if old is None else old.rstrip("\n") + "\n" + content)
+
     def delete(self, key: str) -> None:
         self._s3.delete_object(Bucket=self._bucket, Key=self.check_key(key))
 
@@ -96,9 +100,21 @@ def build_server(store: MemoryStore):
         return _text(out)
 
     @tool(
+        "memory_append",
+        "Add text to the end of one memory file, creating it if needed. "
+        "Existing content is kept. This is the normal way to save something.",
+        {"path": str, "content": str},
+    )
+    async def memory_append(args):
+        out = await call(store.append, args["path"], args["content"])
+        if isinstance(out, ValueError):
+            return _text(str(out), True)
+        return _text(f"appended to {args['path']}")
+
+    @tool(
         "memory_write",
-        "Create or replace one memory file with the full content given. "
-        "Read the file first if it exists, since this overwrites it.",
+        "Replace one memory file with the full content given. There is no undo: "
+        "read the file first and carry over every line that is still true.",
         {"path": str, "content": str},
     )
     async def memory_write(args):
@@ -115,5 +131,5 @@ def build_server(store: MemoryStore):
         return _text(f"deleted {args['path']}")
 
     return create_sdk_mcp_server(
-        "memory", tools=[memory_list, memory_read, memory_write, memory_delete]
+        "memory", tools=[memory_list, memory_read, memory_append, memory_write, memory_delete]
     )

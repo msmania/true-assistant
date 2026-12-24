@@ -14,6 +14,7 @@ Not in v1: scheduled tasks, approval prompts, Google Drive.
 | Path | Purpose |
 |---|---|
 | `assistant/bot.py` | Discord front end and entry point |
+| `assistant/context.md` | Standing instructions loaded into every session; edit this to change how the assistant behaves |
 | `assistant/agent.py` | One agent turn: system prompt, session resume |
 | `assistant/memory.py` | R2 store and the `memory_*` tools |
 | `assistant/sessions.py` | Channel-to-session map (`sessions.json`) |

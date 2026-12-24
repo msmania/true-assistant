@@ -15,5 +15,8 @@ dev = ["pytest"]
 [tool.setuptools]
 packages = ["assistant"]
 
+[tool.setuptools.package-data]
+assistant = ["*.md"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
