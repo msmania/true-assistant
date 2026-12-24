@@ -30,14 +30,19 @@ State on the volume (`/data`): `workspace/` (the agent's working directory), `cl
 
 ## Run on EC2 (arm64)
 
+Every push to `main` builds an arm64 image and publishes it to GHCR as `ghcr.io/msmania/true-assistant:latest` (plus a `sha-<commit>` tag).
+
 ```sh
-sudo dnf install -y docker git && sudo systemctl enable --now docker
-git clone https://github.com/msmania/true-assistant && cd true-assistant
-sudo docker build -t true-assistant .
+sudo dnf install -y docker && sudo systemctl enable --now docker
+# Only while the package is private: log in with a token that has read:packages.
+sudo docker login ghcr.io -u msmania
+sudo docker pull ghcr.io/msmania/true-assistant:latest
 sudo docker run -d --name assistant --restart unless-stopped \
-  --env-file .env -v assistant-data:/data true-assistant
+  --env-file .env -v assistant-data:/data ghcr.io/msmania/true-assistant:latest
 sudo docker logs -f assistant
 ```
+
+To update: pull again, then `sudo docker rm -f assistant` and repeat the `docker run`.
 
 ## Tests
 
