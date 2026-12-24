@@ -4,6 +4,9 @@ RUN apt-get update \
  && apt-get install -y --no-install-recommends git gh ca-certificates ripgrep \
  && rm -rf /var/lib/apt/lists/*
 
+# Let plain `git` over HTTPS use GH_TOKEN, through gh's credential helper.
+RUN git config --system credential.https://github.com.helper '!gh auth git-credential'
+
 # The agent runs with permission checks off, which the CLI refuses as root.
 RUN useradd --create-home --uid 1000 assistant \
  && mkdir /data && chown assistant /data
