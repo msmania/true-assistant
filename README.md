@@ -4,7 +4,7 @@ A personal agent on the Claude API, reached through a Discord bot.
 
 - **Agent loop:** Claude Agent SDK (Python), with file, shell and web tools in a persistent workspace.
 - **Memory:** markdown objects in a Cloudflare R2 bucket, shared by every conversation. `index.md` is loaded into each prompt; other files are read on demand.
-- **Conversations:** a DM is one long conversation (`!new` starts a fresh one, `!compact` shrinks it to a summary). In a server, mention the bot to open a thread; the thread is the conversation.
+- **Conversations:** a DM is one long conversation (`!new` starts a fresh one, `!compact` shrinks it to a summary). In a server, mention the bot to open a thread; the thread is the conversation. The **Close Thread** button under each reply (or `!delete`, which does not ask first) permanently deletes the conversation's transcript from the volume and archives the thread. Discord messages, workspace files and memory are kept.
 - **Access:** the bot answers only the Discord user ids in `ALLOWED_USER_IDS`.
 
 - **Approvals:** `git push` and `gh` commands that write wait for an Approve button in Discord. The list is in `assistant/approvals.py`. Setting `ALLOW_PR_CREATION=true` lets it push a feature branch and open a pull request without asking.

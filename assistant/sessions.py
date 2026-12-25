@@ -7,8 +7,11 @@ cost after its last reply.
 
 import json
 import os
+import shutil
 from dataclasses import asdict, dataclass
 from pathlib import Path
+
+from claude_agent_sdk import delete_session
 
 
 @dataclass(frozen=True)
@@ -16,6 +19,21 @@ class Session:
     id: str
     total_usd: float | None = None  # None: not recorded
     context_tokens: int | None = None  # size of the thread at its last reply
+
+
+def delete_session_data(session_id: str) -> None:
+    """Permanently delete what the SDK keeps on disk for one session.
+
+    Raises ValueError, before touching anything, if the id is not a UUID.
+    """
+    try:
+        delete_session(session_id)  # the transcript and its subagent folder
+    except FileNotFoundError:
+        pass  # already expired
+    config_dir = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    env_dir = config_dir / "session-env" / session_id
+    if env_dir.exists():
+        shutil.rmtree(env_dir)
 
 
 class SessionMap:

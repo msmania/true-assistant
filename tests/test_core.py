@@ -90,6 +90,53 @@ def test_session_map(tmp_path):
     assert SessionMap(p).get(1) == Session("old", None)
 
 
+def test_close_waits_for_the_turn_and_deletes_only_its_session(tmp_path, monkeypatch):
+    from collections import defaultdict
+    from assistant.bot import Bot
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path))
+    mine, other = "11111111-1111-4111-8111-111111111111", "22222222-2222-4222-8222-222222222222"
+    project = tmp_path / "projects" / "-data-workspace"
+
+    def files(sid):
+        return [project / f"{sid}.jsonl", project / sid / "subagents", tmp_path / "session-env" / sid]
+
+    for sid in (mine, other):
+        transcript, *dirs = files(sid)
+        for d in dirs:
+            d.mkdir(parents=True)
+        transcript.write_text("{}\n")
+
+    class Channel:
+        id = 1
+        sent = []
+
+        async def send(self, text):
+            self.sent.append(text)
+
+    bot = Bot.__new__(Bot)  # no Discord connection
+    bot._sessions = SessionMap(tmp_path / "sessions.json")
+    bot._sessions.set(2, Session(other))
+    bot._locks = defaultdict(asyncio.Lock)
+
+    async def scenario():
+        async with bot._locks[1]:  # a first turn, which saves its session at the end
+            closing = asyncio.create_task(bot.close_conversation(Channel()))
+            await asyncio.sleep(0.05)
+            assert not closing.done() and files(mine)[0].exists()
+            bot._sessions.set(1, Session(mine))
+        await closing
+
+    asyncio.run(scenario())
+    assert bot._sessions.get(1) is None and bot._sessions.get(2) == Session(other)
+    assert not any(f.exists() for f in files(mine))
+    assert all(f.exists() for f in files(other))
+
+    # An id that is not a UUID must never reach the recursive delete.
+    bot._sessions.set(1, Session(".."))
+    asyncio.run(bot.close_conversation(Channel()))
+    assert all(f.exists() for f in files(other)) and "Could not delete" in Channel.sent[-1]
+
+
 def test_split_message():
     assert split_message("hi") == ["hi"]
     assert split_message("") == []

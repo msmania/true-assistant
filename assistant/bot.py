@@ -1,7 +1,8 @@
 """Discord front end.
 
 - A DM with the bot is one long conversation. `!new` starts a fresh one;
-  `!compact` (or `/compact`) replaces its history with a summary.
+  `!compact` (or `/compact`) replaces its history with a summary; `!delete`
+  (or the Close Thread button) deletes its saved transcript.
 - In a server, mentioning the bot opens a thread; every message from an
   allowed user in that thread continues the same conversation.
 """
@@ -16,7 +17,7 @@ from . import config
 from .agent import Agent
 from .approvals import APPROVAL_TIMEOUT
 from .memory import MemoryStore
-from .sessions import Session, SessionMap
+from .sessions import Session, SessionMap, delete_session_data
 
 log = logging.getLogger(__name__)
 DISCORD_LIMIT = 2000
@@ -67,21 +68,57 @@ class ApprovalView(discord.ui.View):
         await self._decide(interaction, False)
 
 
-class CompactView(discord.ui.View):
-    """A Compact button under a reply. It has no timeout and a fixed id, so
+class ReplyView(discord.ui.View):
+    """The buttons under a reply. They have no timeout and fixed ids, so
     buttons on old messages keep working after the bot restarts."""
 
-    def __init__(self, bot: "Bot"):
+    def __init__(self, bot: "Bot", offer_compact: bool = True):
         super().__init__(timeout=None)
         self._bot = bot
+        if not offer_compact:
+            self.remove_item(self.compact)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return interaction.user.id in self._bot.allowed_user_ids
 
     @discord.ui.button(label="Compact", style=discord.ButtonStyle.secondary, custom_id="compact")
     async def compact(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.edit_message(view=None)  # one use per button
+        # One use per button; Close Thread stays.
+        await interaction.response.edit_message(view=ReplyView(self._bot, offer_compact=False))
         await self._bot.turn(interaction.channel, COMPACT)
+
+    @discord.ui.button(label="Close Thread", style=discord.ButtonStyle.secondary, custom_id="close")
+    async def close(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(
+            "Close this conversation and permanently delete its saved transcript? "
+            "Discord messages, workspace files and long-term memory are kept.",
+            view=ConfirmCloseView(self._bot),
+            ephemeral=True,
+        )
+
+
+class ConfirmCloseView(discord.ui.View):
+    """Asks before deleting. Only the person who pressed Close Thread sees it."""
+
+    def __init__(self, bot: "Bot"):
+        super().__init__(timeout=APPROVAL_TIMEOUT)
+        self._bot = bot
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id in self._bot.allowed_user_ids
+
+    @discord.ui.button(label="Delete and close", style=discord.ButtonStyle.danger)
+    async def confirm(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(
+            content="Closing, once any reply in progress has finished.", view=None
+        )
+        await self._bot.close_conversation(interaction.channel)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
+        self.stop()
+        await interaction.response.edit_message(content="Not closed.", view=None)
 
 
 class Bot(discord.Client):
@@ -99,8 +136,7 @@ class Bot(discord.Client):
         return self._cfg.allowed_user_ids
 
     async def setup_hook(self):
-        self._compact_view = CompactView(self)
-        self.add_view(self._compact_view)
+        self.add_view(ReplyView(self))
 
     async def on_ready(self):
         log.info("logged in as %s, version %s", self.user, self._cfg.version)
@@ -146,10 +182,37 @@ class Bot(discord.Client):
             self._sessions.clear(channel.id)
             await channel.send("Started a new conversation.")
             return
+        if prompt == "!delete":
+            await self.close_conversation(channel)
+            return
         if prompt == "!compact":
             prompt = COMPACT
         if prompt:
             await self.turn(channel, prompt)
+
+    async def close_conversation(self, channel):
+        """Delete this conversation's session data and archive its thread."""
+        async with self._locks[channel.id]:  # a running turn still writes to the session
+            session = self._sessions.get(channel.id)
+            if session is None:
+                note = "There was no saved conversation to delete."
+            else:
+                try:
+                    await asyncio.to_thread(delete_session_data, session.id)
+                except (OSError, ValueError) as e:
+                    # Keep the map entry, so that closing can be tried again.
+                    log.exception("could not delete session %s", session.id)
+                    await channel.send(f"Could not delete the transcript: `{type(e).__name__}: {e}`"[:DISCORD_LIMIT])
+                    return
+                self._sessions.clear(channel.id)
+                log.info("channel=%s session=%s deleted", channel.id, session.id)
+                note = "Closed, and deleted the saved transcript."
+            await channel.send(f"{note} A new message here starts a fresh conversation.")
+            if isinstance(channel, discord.Thread):
+                try:
+                    await channel.edit(archived=True)
+                except discord.HTTPException:
+                    log.warning("could not archive thread %s", channel.id, exc_info=True)
 
     async def turn(self, channel, prompt: str):
         """Run one agent turn for this conversation and post the reply."""
@@ -191,8 +254,8 @@ class Bot(discord.Client):
                     chunks.append(reply.footer)
             offer_compact = (reply.context_tokens or 0) >= COMPACT_BUTTON_TOKENS
             for i, chunk in enumerate(chunks):
-                if offer_compact and i == len(chunks) - 1:
-                    await channel.send(chunk, view=self._compact_view)
+                if i == len(chunks) - 1:
+                    await channel.send(chunk, view=ReplyView(self, offer_compact))
                 else:
                     await channel.send(chunk)
 
