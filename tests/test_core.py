@@ -280,3 +280,60 @@ def test_compaction_note_and_session_size(tmp_path):
     assert m.get(1) == Session("old-bare-id") and m.get(2).context_tokens is None
     m.set(2, Session("b", 2.0, 30_000))
     assert SessionMap(p).get(2).context_tokens == 30_000
+
+
+class FakeDriveHTTP:
+    """Answers the few Drive REST calls the tools make."""
+
+    def __init__(self):
+        self.calls = []
+
+    def get(self, url, params=None, timeout=None):
+        self.calls.append((url, params))
+
+        class R:
+            status_code = 200
+            text = ""
+            content = b""
+
+            def json(self):
+                return self._json
+
+        r = R()
+        fid = url.rsplit("/files", 1)[1].strip("/")
+        metas = {
+            "doc1": {"id": "doc1", "name": "Plan", "mimeType": "application/vnd.google-apps.document"},
+            "txt1": {"id": "txt1", "name": "notes.txt", "mimeType": "text/plain", "size": "5"},
+            "pdf1": {"id": "pdf1", "name": "a/b.pdf", "mimeType": "application/pdf", "size": "4"},
+        }
+        if fid == "":
+            r._json = {"files": list(metas.values())}
+        elif fid == "doc1/export":
+            r.text = "# Plan\nbody"
+        elif fid == "missing":
+            r.status_code = 404
+        elif params.get("alt") == "media":
+            r.content = b"hello" if fid == "txt1" else b"%PDF"
+        else:
+            r._json = metas[fid]
+        return r
+
+
+def test_drive(tmp_path):
+    from assistant.drive import Drive, DriveError, load_key
+    http = FakeDriveHTTP()
+    d = Drive(http, tmp_path / "drive")
+    assert [f["id"] for f in d.search("it's")] == ["doc1", "txt1", "pdf1"]
+    assert "it\\'s" in http.calls[-1][1]["q"] and "trashed = false" in http.calls[-1][1]["q"]
+    d.list(None)
+    assert "sharedWithMe" in http.calls[-1][1]["q"]
+    d.list("folder9")
+    assert "'folder9' in parents" in http.calls[-1][1]["q"]
+    assert "exported as Markdown" in d.read("doc1") and "body" in d.read("doc1")
+    assert d.read("txt1").endswith("hello")
+    assert "Saved a copy" in d.read("pdf1") and (tmp_path / "drive" / "a_b.pdf").read_bytes() == b"%PDF"
+    with pytest.raises(DriveError):
+        d.read("missing")
+    import base64, json
+    key = json.dumps({"type": "service_account", "private_key": "a\nb"})
+    assert load_key(key) == load_key(base64.b64encode(key.encode()).decode()) == json.loads(key)

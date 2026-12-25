@@ -9,7 +9,9 @@ A personal agent on the Claude API, reached through a Discord bot.
 
 - **Approvals:** `git push` and `gh` commands that write wait for an Approve button in Discord. The list is in `assistant/approvals.py`. Setting `ALLOW_PR_CREATION=true` lets it push a feature branch and open a pull request without asking.
 
-Not yet: scheduled tasks, Google Drive.
+- **Google Drive:** optional and read-only, through a service account. The bot reads only the folders you share with that account's email address.
+
+Not yet: scheduled tasks, calendar, email.
 
 ## Layout
 
@@ -19,6 +21,7 @@ Not yet: scheduled tasks, Google Drive.
 | `assistant/context.md` | Standing instructions loaded into every session; edit this to change how the assistant behaves |
 | `assistant/agent.py` | One agent turn: system prompt, session resume |
 | `assistant/approvals.py` | Which actions wait for approval, and the hook that holds them |
+| `assistant/drive.py` | Read-only Google Drive tools |
 | `assistant/memory.py` | R2 store and the `memory_*` tools |
 | `assistant/sessions.py` | Channel-to-session map and running cost (`sessions.json`) |
 | `assistant/config.py` | Environment variables |

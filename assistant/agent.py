@@ -15,6 +15,7 @@ from claude_agent_sdk import (
 )
 
 from .approvals import Approver, build_hooks
+from . import drive
 from .memory import INDEX_KEY, MemoryStore, build_server
 from .sessions import Session
 
@@ -99,7 +100,10 @@ class Agent:
     def __init__(self, cfg, store: MemoryStore):
         self._cfg = cfg
         self._store = store
-        self._memory_server = build_server(store)
+        self._servers = {"memory": build_server(store)}
+        if cfg.google_service_account:
+            files = drive.Drive.from_key(cfg.google_service_account, cfg.workspace / "drive")
+            self._servers["drive"] = drive.build_server(files)
         cfg.workspace.mkdir(parents=True, exist_ok=True)
 
     async def _options(self, session_id: str | None, approve: Approver) -> ClaudeAgentOptions:
@@ -115,7 +119,7 @@ class Agent:
                     f"\n# Current index.md\n{index or '(empty: no memory files yet)'}"
                 ),
             },
-            mcp_servers={"memory": self._memory_server},
+            mcp_servers=self._servers,
             # No permission prompts inside the workspace; remote writes are held
             # by the PreToolUse hook until the person approves them.
             permission_mode="bypassPermissions",

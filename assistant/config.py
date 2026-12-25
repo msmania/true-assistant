@@ -17,6 +17,7 @@ class Config:
     model: str | None
     version: str
     allow_pr_creation: bool
+    google_service_account: str | None
 
     @property
     def workspace(self) -> Path:
@@ -41,5 +42,6 @@ def load() -> Config:
         data_dir=Path(env.get("DATA_DIR", "/data")),
         model=env.get("CLAUDE_MODEL") or None,
         version=env.get("ASSISTANT_VERSION") or "unknown",
+        google_service_account=env.get("GOOGLE_SERVICE_ACCOUNT_JSON") or None,
         allow_pr_creation=env.get("ALLOW_PR_CREATION", "").strip().lower() in ("1", "true", "yes", "on"),
     )
