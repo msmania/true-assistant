@@ -34,19 +34,19 @@ State on the volume (`/data`): `workspace/` (the agent's working directory), `cl
 
 ## Run on EC2 (arm64)
 
-Every push to `main` builds an arm64 image and publishes it to GHCR as `ghcr.io/msmania/true-assistant:latest` (plus a `sha-<commit>` tag).
+Every push to `main` builds an arm64 image, publishes it to GHCR as `ghcr.io/msmania/true-assistant:latest` (plus a `sha-<commit>` tag), and then redeploys the instance by running [`deploy/reset.sh`](deploy/reset.sh) on it through AWS Systems Manager.
+
+One-time setup on the instance:
 
 ```sh
 sudo dnf install -y docker && sudo systemctl enable --now docker
-# Only while the package is private: log in with a token that has read:packages.
-sudo docker login ghcr.io -u msmania
-sudo docker pull ghcr.io/msmania/true-assistant:latest
-sudo docker run -d --name assistant --restart unless-stopped \
-  --env-file .env -v assistant-data:/data ghcr.io/msmania/true-assistant:latest
-sudo docker logs -f assistant
+sudo mkdir -p /app/assistant
+sudo cp .env /app/assistant/.env && sudo chmod 600 /app/assistant/.env
 ```
 
-To update: pull again, then `sudo docker rm -f assistant` and repeat the `docker run`.
+To deploy by hand, run `deploy/reset.sh` as root on the instance.
+
+The deploy job needs, in AWS: an instance role with `AmazonSSMManagedInstanceCore`, a GitHub OIDC provider, and a role that the `main` branch of this repo can assume, allowed to send `AWS-RunShellScript` to the instance. In the repo: secrets `AWS_DEPLOY_ROLE_ARN` and `AWS_INSTANCE_ID`, and variable `AWS_REGION`.
 
 ## Tests
 
