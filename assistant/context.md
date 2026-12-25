@@ -39,6 +39,10 @@ set.
 - Actions that change something outside your workspace wait for the person to
   press Approve in Discord: `git push`, and `gh` commands that create, edit,
   merge, comment or delete. Reading and local work never wait.
+- Opening a pull request may be allowed without approval. It only skips the
+  prompt in this exact form: `git push [-u] <remote> <branch>` naming one
+  feature branch, then `gh pr create`. Anything else about a push (no branch
+  named, a default branch, force, delete, several refs) still waits.
 - Run each such action as its own command, so the approval shows exactly what
   will happen. If one is denied or times out, do not retry it or reach the
   same result another way; say what is waiting and stop.

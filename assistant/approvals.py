@@ -7,6 +7,7 @@ is still the hard limit on what the agent can reach.
 """
 
 import re
+import shlex
 from collections.abc import Awaitable, Callable
 
 from claude_agent_sdk import HookMatcher
@@ -54,21 +55,73 @@ GATED_TOOLS: dict[str, str] = {}
 Approver = Callable[[str, str], Awaitable[bool]]
 
 
-def gate(tool_name: str, tool_input: dict) -> tuple[str, str] | None:
+# With ALLOW_PR_CREATION on, these two run without asking, because neither can
+# change a default branch: pushing one named feature branch, and opening a
+# pull request. Everything else in GATED_COMMANDS still waits.
+DEFAULT_BRANCHES = {"main", "master", "HEAD"}
+_SAFE_PUSH_FLAGS = {"-u", "--set-upstream", "-q", "--quiet", "-v", "--verbose", "--progress"}
+_PLAIN_NAME = re.compile(r"[A-Za-z0-9._/-]+")
+_SEPARATORS = re.compile(r"&&|\|\||[;|&\n]")
+
+
+def _tokens(segment: str) -> list[str] | None:
+    """Split one simple command into words; None if it uses shell expansion."""
+    if "$" in segment or "`" in segment or "<(" in segment:
+        return None
+    try:
+        return shlex.split(segment)
+    except ValueError:
+        return None
+
+
+def _is_feature_branch_push(tokens: list[str]) -> bool:
+    """True for `git [-C dir] push [-u] <remote> <branch>` to a non-default branch."""
+    if not tokens or tokens[0] != "git":
+        return False
+    i = 1
+    while i < len(tokens) and tokens[i] == "-C":
+        i += 2
+    if i >= len(tokens) or tokens[i] != "push":
+        return False
+    args = tokens[i + 1:]
+    if any(a.startswith("-") and a not in _SAFE_PUSH_FLAGS for a in args):
+        return False  # --force, --delete, --all, --mirror, --tags, ...
+    names = [a for a in args if not a.startswith("-")]
+    if len(names) != 2 or not all(_PLAIN_NAME.fullmatch(n) for n in names):
+        return False  # no explicit branch, several refs, or a src:dst / +ref spec
+    branch = names[1].removeprefix("refs/heads/")
+    return branch not in DEFAULT_BRANCHES and not branch.startswith("refs/")
+
+
+def _is_pr_creation(segment: str) -> bool:
+    tokens = _tokens(segment)
+    if tokens is None:
+        return False
+    return tokens[:3] == ["gh", "pr", "create"] or _is_feature_branch_push(tokens)
+
+
+def gate(tool_name: str, tool_input: dict, allow_pr_creation: bool = False) -> tuple[str, str] | None:
     """Return (label, detail) when this tool call must wait for approval."""
     if tool_name in GATED_TOOLS:
         return GATED_TOOLS[tool_name], str(tool_input)
     if tool_name == "Bash":
         command = tool_input.get("command", "")
-        for label, pattern in GATED_COMMANDS:
-            if pattern.search(command):
-                return label, command
+        # Judge each simple command on its own, so an allowed one cannot carry
+        # a gated one past the check in the same line.
+        for segment in _SEPARATORS.split(command):
+            for label, pattern in GATED_COMMANDS:
+                if pattern.search(segment):
+                    if allow_pr_creation and _is_pr_creation(segment.strip()):
+                        break
+                    return label, command
     return None
 
 
-def build_hooks(approve: Approver) -> dict:
+def build_hooks(approve: Approver, allow_pr_creation: bool = False) -> dict:
     async def pre_tool_use(hook_input, tool_use_id, context):
-        hit = gate(hook_input["tool_name"], hook_input.get("tool_input") or {})
+        hit = gate(
+            hook_input["tool_name"], hook_input.get("tool_input") or {}, allow_pr_creation
+        )
         if hit is None:
             return {}
         approved = await approve(*hit)

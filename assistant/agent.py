@@ -102,7 +102,7 @@ class Agent:
             # No permission prompts inside the workspace; remote writes are held
             # by the PreToolUse hook until the person approves them.
             permission_mode="bypassPermissions",
-            hooks=build_hooks(approve),
+            hooks=build_hooks(approve, self._cfg.allow_pr_creation),
             cwd=self._cfg.workspace,
             model=self._cfg.model,
             resume=session_id,

@@ -168,3 +168,49 @@ def test_reply_cost_excludes_earlier_turns():
     assert _reply_cost(1.91, Session("s", None)) is None  # session from before totals were saved
     assert _reply_cost(0.08, Session("s", 1.83)) == 0.08  # total restarted
     assert _reply_cost(None, Session("s", 1.83)) is None
+
+
+@pytest.mark.parametrize("command", [
+    "git -C /data/workspace/true-assistant push -u origin fix/reply-cost",
+    "git -C /data/workspace/true-assistant push origin fix/reply-cost",
+    "git push --set-upstream origin feature-1",
+    "git push origin refs/heads/topic",
+    'gh pr create --repo msmania/true-assistant --draft --base main --head fix/reply-cost --title "Show the reply\'s own cost" --body-file /tmp/pr.md',
+    "cd repo && git push -u origin feat && gh pr create --draft --fill",
+])
+def test_pr_creation_allowed_when_enabled(command):
+    from assistant.approvals import gate
+    assert gate("Bash", {"command": command}, allow_pr_creation=True) is None
+    assert gate("Bash", {"command": command}) is not None  # still gated by default
+
+
+@pytest.mark.parametrize("command", [
+    "git push",
+    "git push origin",
+    "git push origin main",
+    "git push origin master",
+    "git push origin HEAD",
+    "git push origin refs/heads/main",
+    "git push origin feat:main",
+    "git push origin +feat",
+    "git push --force origin feat",
+    "git push -f origin feat",
+    "git push --force-with-lease origin feat",
+    "git push --delete origin feat",
+    "git push origin feat main",
+    "git push --all origin",
+    "git push --tags origin feat",
+    "git push origin $BRANCH",
+    "git push origin $(git branch --show-current)",
+    "git -c remote.origin.push=refs/heads/x:refs/heads/main push origin feat",
+    "GIT_DIR=x git push origin feat",
+    "gh pr merge 1 --squash",
+    "gh pr create --fill && gh pr merge --auto",
+    'gh pr create --title "$(gh pr merge 3)"',
+    "gh pr create --fill; gh repo delete o/r --yes",
+    "git push origin feat\ngh pr merge 2",
+    "gh issue comment 5 -b hi",
+])
+def test_pr_creation_flag_keeps_other_writes_gated(command):
+    from assistant.approvals import gate
+    assert gate("Bash", {"command": command}, allow_pr_creation=True) is not None

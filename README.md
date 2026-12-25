@@ -7,7 +7,7 @@ A personal agent on the Claude API, reached through a Discord bot.
 - **Conversations:** a DM is one long conversation (`!new` starts a fresh one). In a server, mention the bot to open a thread; the thread is the conversation.
 - **Access:** the bot answers only the Discord user ids in `ALLOWED_USER_IDS`.
 
-- **Approvals:** `git push` and `gh` commands that write wait for an Approve button in Discord. The list is in `assistant/approvals.py`.
+- **Approvals:** `git push` and `gh` commands that write wait for an Approve button in Discord. The list is in `assistant/approvals.py`. Setting `ALLOW_PR_CREATION=true` lets it push a feature branch and open a pull request without asking.
 
 Not yet: scheduled tasks, Google Drive.
 

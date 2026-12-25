@@ -16,6 +16,7 @@ class Config:
     data_dir: Path
     model: str | None
     version: str
+    allow_pr_creation: bool
 
     @property
     def workspace(self) -> Path:
@@ -40,4 +41,5 @@ def load() -> Config:
         data_dir=Path(env.get("DATA_DIR", "/data")),
         model=env.get("CLAUDE_MODEL") or None,
         version=env.get("ASSISTANT_VERSION") or "unknown",
+        allow_pr_creation=env.get("ALLOW_PR_CREATION", "").strip().lower() in ("1", "true", "yes", "on"),
     )
