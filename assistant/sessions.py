@@ -1,27 +1,39 @@
 """Map a Discord channel (DM or thread) to its Claude session id.
 
 The transcripts themselves are kept by the Agent SDK under CLAUDE_CONFIG_DIR;
-this file only remembers which one belongs to which channel.
+this file only remembers which one belongs to which channel, and what it had
+cost after its last reply.
 """
 
 import json
 import os
+from dataclasses import asdict, dataclass
 from pathlib import Path
+
+
+@dataclass(frozen=True)
+class Session:
+    id: str
+    total_usd: float | None = None  # None: not recorded
 
 
 class SessionMap:
     def __init__(self, path: Path):
         self._path = path
-        self._map: dict[str, str] = {}
+        self._map: dict[str, Session] = {}
         if path.exists():
-            self._map = json.loads(path.read_text())
+            # Files written before costs were recorded hold a bare session id.
+            self._map = {
+                channel: Session(v) if isinstance(v, str) else Session(**v)
+                for channel, v in json.loads(path.read_text()).items()
+            }
 
-    def get(self, channel_id: int) -> str | None:
+    def get(self, channel_id: int) -> Session | None:
         return self._map.get(str(channel_id))
 
-    def set(self, channel_id: int, session_id: str) -> None:
-        if self._map.get(str(channel_id)) != session_id:
-            self._map[str(channel_id)] = session_id
+    def set(self, channel_id: int, session: Session) -> None:
+        if self._map.get(str(channel_id)) != session:
+            self._map[str(channel_id)] = session
             self._save()
 
     def clear(self, channel_id: int) -> None:
@@ -30,5 +42,5 @@ class SessionMap:
 
     def _save(self) -> None:
         tmp = self._path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._map, indent=1))
+        tmp.write_text(json.dumps({c: asdict(s) for c, s in self._map.items()}, indent=1))
         os.replace(tmp, self._path)
