@@ -146,3 +146,14 @@ def test_hook_decisions():
     assert seen == [("git push", "git push")] * 2
     assert asyncio.run(hook_for(False)({"tool_name": "Read", "tool_input": {}}, "id", None)) == {}
     assert len(seen) == 2
+
+
+def test_reply_footer():
+    from assistant.agent import Reply, _context_tokens
+    assert Reply("x", "s", 0.0421, 38_200, 1_000_000).footer == "-# 4.2¢ · ctx 38k/1M"
+    assert Reply("x", "s", 1.5, 250_000, 200_000).footer == "-# $1.50 · ctx 250k/200k"
+    assert Reply("x", "s", None, 900, None).footer == "-# ctx 900"
+    assert Reply("x", "s", None).footer == ""
+    usage = {"input_tokens": 10, "cache_read_input_tokens": 30_000, "cache_creation_input_tokens": 500, "output_tokens": 90}
+    assert _context_tokens(usage) == 30_600
+    assert _context_tokens(None) is None and _context_tokens({}) is None

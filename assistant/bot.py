@@ -132,8 +132,17 @@ class Bot(discord.Client):
                 return
             if reply.session_id:
                 self._sessions.set(channel.id, reply.session_id)
-            log.info("channel=%s session=%s cost=$%s", channel.id, reply.session_id, reply.cost_usd)
-            for chunk in split_message(reply.text):
+            log.info(
+                "channel=%s session=%s cost=$%s context=%s",
+                channel.id, reply.session_id, reply.cost_usd, reply.context_tokens,
+            )
+            chunks = split_message(reply.text)
+            if reply.footer:
+                if len(chunks[-1]) + len(reply.footer) + 1 <= DISCORD_LIMIT:
+                    chunks[-1] += "\n" + reply.footer
+                else:
+                    chunks.append(reply.footer)
+            for chunk in chunks:
                 await channel.send(chunk)
 
 

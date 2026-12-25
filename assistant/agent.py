@@ -5,7 +5,13 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from claude_agent_sdk import ClaudeAgentOptions, ClaudeSDKError, ResultMessage, query
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    ClaudeSDKError,
+    ResultMessage,
+    query,
+)
 
 from .approvals import Approver, build_hooks
 from .memory import INDEX_KEY, MemoryStore, build_server
@@ -20,6 +26,35 @@ class Reply:
     text: str
     session_id: str | None
     cost_usd: float | None
+    context_tokens: int | None = None
+    context_window: int | None = None
+
+    @property
+    def footer(self) -> str:
+        """One small line for Discord: this reply's cost and the thread's size."""
+        parts = []
+        if self.cost_usd is not None:
+            parts.append(f"${self.cost_usd:.2f}" if self.cost_usd >= 0.995 else f"{self.cost_usd * 100:.1f}¢")
+        if self.context_tokens:
+            size = f"ctx {_short(self.context_tokens)}"
+            if self.context_window:
+                size += f"/{_short(self.context_window)}"
+            parts.append(size)
+        return "-# " + " · ".join(parts) if parts else ""
+
+
+def _short(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.3g}M"
+    return f"{n / 1000:.0f}k" if n >= 1000 else str(n)
+
+
+def _context_tokens(usage: dict | None) -> int | None:
+    """Tokens in one API request: everything sent plus the reply it produced."""
+    if not usage:
+        return None
+    keys = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
+    return sum(usage.get(k) or 0 for k in keys) or None
 
 
 class Agent:
@@ -54,16 +89,27 @@ class Agent:
 
     async def _run(self, prompt: str, session_id: str | None, approve: Approver) -> Reply:
         result: ResultMessage | None = None
+        context: int | None = None
         async for message in query(prompt=prompt, options=await self._options(session_id, approve)):
             if isinstance(message, ResultMessage):
                 result = message
+            elif isinstance(message, AssistantMessage) and message.parent_tool_use_id is None:
+                # The last main-thread request shows how large the thread is now.
+                context = _context_tokens(message.usage) or context
         if result is None:
             raise ClaudeSDKError("the agent ended without a result")
         text = result.result or ""
         if result.is_error:
             text = text or "; ".join(result.errors or []) or result.subtype
             text = f"The run failed: {text}"
-        return Reply(text or "(no reply)", result.session_id, result.total_cost_usd)
+        windows = [m.get("contextWindow") or 0 for m in (result.model_usage or {}).values()]
+        return Reply(
+            text or "(no reply)",
+            result.session_id,
+            result.total_cost_usd,
+            context,
+            max(windows, default=0) or None,
+        )
 
     async def ask(self, prompt: str, session_id: str | None, approve: Approver) -> Reply:
         """Send one message. Resumes `session_id` when given; if that transcript
