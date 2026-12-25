@@ -214,3 +214,22 @@ def test_pr_creation_allowed_when_enabled(command):
 def test_pr_creation_flag_keeps_other_writes_gated(command):
     from assistant.approvals import gate
     assert gate("Bash", {"command": command}, allow_pr_creation=True) is not None
+
+
+def test_compaction_note_and_session_size(tmp_path):
+    from assistant.agent import Reply
+    from assistant.sessions import Session
+    assert Reply("x", "s", None).compaction_note == ""
+    assert Reply("x", "s", None, compacted=(182_000, 24_000)).compaction_note == (
+        "Compacted the conversation: ctx 182k → 24k."
+    )
+    assert "now 24k" in Reply("x", "s", None, compacted=(None, 24_000)).compaction_note
+    note = Reply("x", "s", None, compacted=(182_000, None)).compaction_note
+    assert "was ctx 182k" in note and "next reply" in note
+    assert "was" not in Reply("x", "s", None, compacted=(None, None)).compaction_note
+    p = tmp_path / "sessions.json"
+    p.write_text('{"1": "old-bare-id", "2": {"id": "b", "total_usd": 1.5}}')
+    m = SessionMap(p)
+    assert m.get(1) == Session("old-bare-id") and m.get(2).context_tokens is None
+    m.set(2, Session("b", 2.0, 30_000))
+    assert SessionMap(p).get(2).context_tokens == 30_000

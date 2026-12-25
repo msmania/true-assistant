@@ -1,6 +1,7 @@
 """Discord front end.
 
-- A DM with the bot is one long conversation. `!new` starts a fresh one.
+- A DM with the bot is one long conversation. `!new` starts a fresh one;
+  `!compact` (or `/compact`) replaces its history with a summary.
 - In a server, mentioning the bot opens a thread; every message from an
   allowed user in that thread continues the same conversation.
 """
@@ -19,6 +20,9 @@ from .sessions import Session, SessionMap
 
 log = logging.getLogger(__name__)
 DISCORD_LIMIT = 2000
+COMPACT = "/compact"  # the SDK's own command: replace the history with a summary
+# Offer the Compact button once a thread is at least this many tokens.
+COMPACT_BUTTON_TOKENS = 50_000
 
 
 def split_message(text: str, limit: int = DISCORD_LIMIT) -> list[str]:
@@ -63,6 +67,23 @@ class ApprovalView(discord.ui.View):
         await self._decide(interaction, False)
 
 
+class CompactView(discord.ui.View):
+    """A Compact button under a reply. It has no timeout and a fixed id, so
+    buttons on old messages keep working after the bot restarts."""
+
+    def __init__(self, bot: "Bot"):
+        super().__init__(timeout=None)
+        self._bot = bot
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id in self._bot.allowed_user_ids
+
+    @discord.ui.button(label="Compact", style=discord.ButtonStyle.secondary, custom_id="compact")
+    async def compact(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.edit_message(view=None)  # one use per button
+        await self._bot.turn(interaction.channel, COMPACT)
+
+
 class Bot(discord.Client):
     def __init__(self, cfg: config.Config):
         intents = discord.Intents.default()
@@ -72,6 +93,14 @@ class Bot(discord.Client):
         self._agent = Agent(cfg, MemoryStore.from_config(cfg))
         self._sessions = SessionMap(cfg.sessions_file)
         self._locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+    @property
+    def allowed_user_ids(self):
+        return self._cfg.allowed_user_ids
+
+    async def setup_hook(self):
+        self._compact_view = CompactView(self)
+        self.add_view(self._compact_view)
 
     async def on_ready(self):
         log.info("logged in as %s, version %s", self.user, self._cfg.version)
@@ -117,33 +146,55 @@ class Bot(discord.Client):
             self._sessions.clear(channel.id)
             await channel.send("Started a new conversation.")
             return
-        if not prompt:
-            return
+        if prompt == "!compact":
+            prompt = COMPACT
+        if prompt:
+            await self.turn(channel, prompt)
 
+    async def turn(self, channel, prompt: str):
+        """Run one agent turn for this conversation and post the reply."""
         async with self._locks[channel.id]:  # one turn at a time per conversation
+            session = self._sessions.get(channel.id)
+            if prompt == COMPACT and session is None:
+                await channel.send("There is no conversation here to compact yet.")
+                return
             try:
                 async with channel.typing():
-                    reply = await self._agent.ask(
-                        prompt, self._sessions.get(channel.id), self._approver(channel)
-                    )
+                    reply = await self._agent.ask(prompt, session, self._approver(channel))
             except Exception as e:
                 log.exception("agent run failed")
                 await channel.send(f"Something went wrong: `{type(e).__name__}: {e}`"[:DISCORD_LIMIT])
                 return
+            if prompt == COMPACT and reply.compacted is None and not reply.is_error:
+                # The SDK sent no compaction event; report what is known.
+                reply.compacted = (session.context_tokens, None)
             if reply.session_id:
-                self._sessions.set(channel.id, Session(reply.session_id, reply.total_usd))
+                size = reply.context_tokens
+                if size is None and not reply.compacted and session:
+                    size = session.context_tokens
+                self._sessions.set(channel.id, Session(reply.session_id, reply.total_usd, size))
             log.info(
-                "channel=%s session=%s cost=$%s total=$%s context=%s",
-                channel.id, reply.session_id, reply.cost_usd, reply.total_usd, reply.context_tokens,
+                "channel=%s session=%s cost=$%s total=$%s context=%s compacted=%s",
+                channel.id, reply.session_id, reply.cost_usd, reply.total_usd,
+                reply.context_tokens, reply.compacted,
             )
-            chunks = split_message(reply.text)
+            text = reply.text
+            if reply.compacted:
+                # /compact itself has no reply text; a turn that compacted on
+                # its own gets the note after its answer.
+                text = reply.compaction_note if prompt == COMPACT else f"{text}\n\n{reply.compaction_note}"
+            chunks = split_message(text)
             if reply.footer:
                 if len(chunks[-1]) + len(reply.footer) + 1 <= DISCORD_LIMIT:
                     chunks[-1] += "\n" + reply.footer
                 else:
                     chunks.append(reply.footer)
-            for chunk in chunks:
-                await channel.send(chunk)
+            offer_compact = (reply.context_tokens or 0) >= COMPACT_BUTTON_TOKENS
+            for i, chunk in enumerate(chunks):
+                if offer_compact and i == len(chunks) - 1:
+                    await channel.send(chunk, view=self._compact_view)
+                else:
+                    await channel.send(chunk)
 
 
 def main():

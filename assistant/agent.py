@@ -10,6 +10,7 @@ from claude_agent_sdk import (
     ClaudeAgentOptions,
     ClaudeSDKError,
     ResultMessage,
+    SystemMessage,
     query,
 )
 
@@ -30,6 +31,22 @@ class Reply:
     total_usd: float | None = None  # the whole session so far
     context_tokens: int | None = None
     context_window: int | None = None
+    # Set when the thread was compacted during this turn: its size in tokens
+    # before and after, either of which may be unknown.
+    compacted: tuple[int | None, int | None] | None = None
+    is_error: bool = False
+
+    @property
+    def compaction_note(self) -> str:
+        if self.compacted is None:
+            return ""
+        before, after = self.compacted
+        if before and after:
+            return f"Compacted the conversation: ctx {_short(before)} → {_short(after)}."
+        if after:
+            return f"Compacted the conversation: ctx is now {_short(after)}."
+        was = f" (it was ctx {_short(before)})" if before else ""
+        return f"Compacted the conversation{was}. Its new size shows on the next reply."
 
     @property
     def footer(self) -> str:
@@ -111,6 +128,7 @@ class Agent:
     async def _run(self, prompt: str, session: Session | None, approve: Approver) -> Reply:
         result: ResultMessage | None = None
         context: int | None = None
+        compacted: tuple[int | None, int | None] | None = None
         options = await self._options(session.id if session else None, approve)
         async for message in query(prompt=prompt, options=options):
             if isinstance(message, ResultMessage):
@@ -118,6 +136,14 @@ class Agent:
             elif isinstance(message, AssistantMessage) and message.parent_tool_use_id is None:
                 # The last main-thread request shows how large the thread is now.
                 context = _context_tokens(message.usage) or context
+            elif isinstance(message, SystemMessage) and message.subtype == "compact_boundary":
+                meta = message.data.get("compact_metadata") or message.data.get("compactMetadata") or {}
+                before = meta.get("pre_tokens") or meta.get("preTokens") or (
+                    session.context_tokens if session else None
+                )
+                after = meta.get("post_tokens") or meta.get("postTokens")
+                compacted = (before, after)
+                context = after  # later requests in this turn overwrite it
         if result is None:
             raise ClaudeSDKError("the agent ended without a result")
         text = result.result or ""
@@ -132,6 +158,8 @@ class Agent:
             result.total_cost_usd,
             context,
             max(windows, default=0) or None,
+            compacted,
+            result.is_error,
         )
 
     async def ask(self, prompt: str, session: Session | None, approve: Approver) -> Reply:

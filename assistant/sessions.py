@@ -15,6 +15,7 @@ from pathlib import Path
 class Session:
     id: str
     total_usd: float | None = None  # None: not recorded
+    context_tokens: int | None = None  # size of the thread at its last reply
 
 
 class SessionMap:
