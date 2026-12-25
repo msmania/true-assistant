@@ -20,7 +20,7 @@ Not yet: scheduled tasks, Google Drive.
 | `assistant/agent.py` | One agent turn: system prompt, session resume |
 | `assistant/approvals.py` | Which actions wait for approval, and the hook that holds them |
 | `assistant/memory.py` | R2 store and the `memory_*` tools |
-| `assistant/sessions.py` | Channel-to-session map (`sessions.json`) |
+| `assistant/sessions.py` | Channel-to-session map and running cost (`sessions.json`) |
 | `assistant/config.py` | Environment variables |
 
 State on the volume (`/data`): `workspace/` (the agent's working directory), `claude/` (SDK transcripts), `sessions.json`. Losing the volume loses transcripts, not memory.

@@ -15,6 +15,7 @@ from claude_agent_sdk import (
 
 from .approvals import Approver, build_hooks
 from .memory import INDEX_KEY, MemoryStore, build_server
+from .sessions import Session
 
 log = logging.getLogger(__name__)
 
@@ -25,22 +26,30 @@ CONTEXT = (Path(__file__).parent / "context.md").read_text()
 class Reply:
     text: str
     session_id: str | None
-    cost_usd: float | None
+    cost_usd: float | None  # this reply alone
+    total_usd: float | None = None  # the whole session so far
     context_tokens: int | None = None
     context_window: int | None = None
 
     @property
     def footer(self) -> str:
-        """One small line for Discord: this reply's cost and the thread's size."""
+        """One small line for Discord: this reply's cost, the thread's
+        total cost, and the thread's size."""
         parts = []
         if self.cost_usd is not None:
-            parts.append(f"${self.cost_usd:.2f}" if self.cost_usd >= 0.995 else f"{self.cost_usd * 100:.1f}¢")
+            parts.append(_money(self.cost_usd))
+        if self.total_usd is not None:
+            parts.append(f"total {_money(self.total_usd)}")
         if self.context_tokens:
             size = f"ctx {_short(self.context_tokens)}"
             if self.context_window:
                 size += f"/{_short(self.context_window)}"
             parts.append(size)
         return "-# " + " · ".join(parts) if parts else ""
+
+
+def _money(usd: float) -> str:
+    return f"${usd:.2f}" if usd >= 0.995 else f"{usd * 100:.1f}¢"
 
 
 def _short(n: int) -> str:
@@ -55,6 +64,18 @@ def _context_tokens(usage: dict | None) -> int | None:
         return None
     keys = ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
     return sum(usage.get(k) or 0 for k in keys) or None
+
+
+def _reply_cost(total: float | None, resumed: Session | None) -> float | None:
+    """Cost of one reply. The SDK's total_cost_usd covers the whole session,
+    including the turns before a resume, so take off what was already spent."""
+    if total is None or resumed is None:
+        return total
+    if resumed.total_usd is None:
+        return None  # earlier spending is unknown, so the difference is too
+    if total < resumed.total_usd:
+        return total  # the SDK did not carry the earlier total over
+    return total - resumed.total_usd
 
 
 class Agent:
@@ -87,10 +108,11 @@ class Agent:
             resume=session_id,
         )
 
-    async def _run(self, prompt: str, session_id: str | None, approve: Approver) -> Reply:
+    async def _run(self, prompt: str, session: Session | None, approve: Approver) -> Reply:
         result: ResultMessage | None = None
         context: int | None = None
-        async for message in query(prompt=prompt, options=await self._options(session_id, approve)):
+        options = await self._options(session.id if session else None, approve)
+        async for message in query(prompt=prompt, options=options):
             if isinstance(message, ResultMessage):
                 result = message
             elif isinstance(message, AssistantMessage) and message.parent_tool_use_id is None:
@@ -106,18 +128,19 @@ class Agent:
         return Reply(
             text or "(no reply)",
             result.session_id,
+            _reply_cost(result.total_cost_usd, session),
             result.total_cost_usd,
             context,
             max(windows, default=0) or None,
         )
 
-    async def ask(self, prompt: str, session_id: str | None, approve: Approver) -> Reply:
-        """Send one message. Resumes `session_id` when given; if that transcript
+    async def ask(self, prompt: str, session: Session | None, approve: Approver) -> Reply:
+        """Send one message. Resumes `session` when given; if that transcript
         is gone (expired or lost with the volume), starts a new session."""
         try:
-            return await self._run(prompt, session_id, approve)
+            return await self._run(prompt, session, approve)
         except ClaudeSDKError:
-            if session_id is None:
+            if session is None:
                 raise
-            log.warning("could not resume %s, starting a new session", session_id)
+            log.warning("could not resume %s, starting a new session", session.id)
             return await self._run(prompt, None, approve)

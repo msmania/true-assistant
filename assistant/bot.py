@@ -15,7 +15,7 @@ from . import config
 from .agent import Agent
 from .approvals import APPROVAL_TIMEOUT
 from .memory import MemoryStore
-from .sessions import SessionMap
+from .sessions import Session, SessionMap
 
 log = logging.getLogger(__name__)
 DISCORD_LIMIT = 2000
@@ -131,10 +131,10 @@ class Bot(discord.Client):
                 await channel.send(f"Something went wrong: `{type(e).__name__}: {e}`"[:DISCORD_LIMIT])
                 return
             if reply.session_id:
-                self._sessions.set(channel.id, reply.session_id)
+                self._sessions.set(channel.id, Session(reply.session_id, reply.total_usd))
             log.info(
-                "channel=%s session=%s cost=$%s context=%s",
-                channel.id, reply.session_id, reply.cost_usd, reply.context_tokens,
+                "channel=%s session=%s cost=$%s total=$%s context=%s",
+                channel.id, reply.session_id, reply.cost_usd, reply.total_usd, reply.context_tokens,
             )
             chunks = split_message(reply.text)
             if reply.footer:

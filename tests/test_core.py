@@ -5,7 +5,7 @@ from botocore.exceptions import ClientError
 
 from assistant.bot import split_message
 from assistant.memory import MemoryStore, build_server
-from assistant.sessions import SessionMap
+from assistant.sessions import Session, SessionMap
 
 
 class FakeS3:
@@ -82,10 +82,12 @@ def test_session_map(tmp_path):
     p = tmp_path / "sessions.json"
     m = SessionMap(p)
     assert m.get(1) is None
-    m.set(1, "abc")
-    assert SessionMap(p).get(1) == "abc"
+    m.set(1, Session("abc", 0.5))
+    assert SessionMap(p).get(1) == Session("abc", 0.5)
     m.clear(1)
     assert SessionMap(p).get(1) is None
+    p.write_text('{"1": "old"}')  # the format before costs were recorded
+    assert SessionMap(p).get(1) == Session("old", None)
 
 
 def test_split_message():
@@ -150,10 +152,19 @@ def test_hook_decisions():
 
 def test_reply_footer():
     from assistant.agent import Reply, _context_tokens
-    assert Reply("x", "s", 0.0421, 38_200, 1_000_000).footer == "-# 4.2¢ · ctx 38k/1M"
-    assert Reply("x", "s", 1.5, 250_000, 200_000).footer == "-# $1.50 · ctx 250k/200k"
-    assert Reply("x", "s", None, 900, None).footer == "-# ctx 900"
+    assert Reply("x", "s", 0.0421, 1.91, 38_200, 1_000_000).footer == "-# 4.2¢ · total $1.91 · ctx 38k/1M"
+    assert Reply("x", "s", 1.5, 1.5, 250_000, 200_000).footer == "-# $1.50 · total $1.50 · ctx 250k/200k"
+    assert Reply("x", "s", None, None, 900, None).footer == "-# ctx 900"
     assert Reply("x", "s", None).footer == ""
     usage = {"input_tokens": 10, "cache_read_input_tokens": 30_000, "cache_creation_input_tokens": 500, "output_tokens": 90}
     assert _context_tokens(usage) == 30_600
     assert _context_tokens(None) is None and _context_tokens({}) is None
+
+
+def test_reply_cost_excludes_earlier_turns():
+    from assistant.agent import _reply_cost
+    assert _reply_cost(1.9076, Session("s", 1.8269)) == pytest.approx(0.0807)
+    assert _reply_cost(0.08, None) == 0.08  # new session
+    assert _reply_cost(1.91, Session("s", None)) is None  # session from before totals were saved
+    assert _reply_cost(0.08, Session("s", 1.83)) == 0.08  # total restarted
+    assert _reply_cost(None, Session("s", 1.83)) is None
