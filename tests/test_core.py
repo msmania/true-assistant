@@ -302,7 +302,8 @@ class FakeDriveHTTP:
         r = R()
         fid = url.rsplit("/files", 1)[1].strip("/")
         metas = {
-            "doc1": {"id": "doc1", "name": "Plan", "mimeType": "application/vnd.google-apps.document"},
+            "doc1": {"id": "doc1", "name": "Plan", "mimeType": "application/vnd.google-apps.document",
+                     "owners": [{"emailAddress": "a@example.com"}]},
             "txt1": {"id": "txt1", "name": "notes.txt", "mimeType": "text/plain", "size": "5"},
             "pdf1": {"id": "pdf1", "name": "a/b.pdf", "mimeType": "application/pdf", "size": "4"},
         }
@@ -334,6 +335,10 @@ def test_drive(tmp_path):
     assert "Saved a copy" in d.read("pdf1") and (tmp_path / "drive" / "a_b.pdf").read_bytes() == b"%PDF"
     with pytest.raises(DriveError):
         d.read("missing")
+    from assistant.drive import _row
+    rows = [_row(f) for f in d.list(None)]
+    assert "owner=a@example.com" in rows[0] and "owner=shared drive" in rows[1]
+    assert "owner a@example.com" in d.read("doc1")
     import base64, json
     key = json.dumps({"type": "service_account", "private_key": "a\nb"})
     assert load_key(key) == load_key(base64.b64encode(key.encode()).decode()) == json.loads(key)

@@ -2,7 +2,8 @@
 
 The service account sees only the files and folders shared with its email
 address, so sharing a folder is how the person decides what the agent can
-read. Nothing here can change Drive.
+read. Folders from any number of Google accounts can be shared with the same
+service account; listings show each file's owner. Nothing here can change Drive.
 """
 
 import asyncio
@@ -16,7 +17,7 @@ from claude_agent_sdk import create_sdk_mcp_server, tool
 API = "https://www.googleapis.com/drive/v3/files"
 SCOPES = ["https://www.googleapis.com/auth/drive.readonly"]
 FOLDER = "application/vnd.google-apps.folder"
-FIELDS = "id,name,mimeType,modifiedTime,size,webViewLink"
+FIELDS = "id,name,mimeType,modifiedTime,size,webViewLink,owners(emailAddress)"
 MAX_TEXT = 150_000  # characters returned inline before the rest is cut
 MAX_DOWNLOAD = 25 * 1024 * 1024
 
@@ -86,7 +87,11 @@ class Drive:
     def read(self, file_id: str) -> str:
         meta = self._get(f"{API}/{file_id}", fields=FIELDS).json()
         name, mime = meta["name"], meta["mimeType"]
-        header = f"# {name}\n{meta.get('webViewLink', '')}\nmodified {meta.get('modifiedTime', '?')}\n\n"
+        owner = ", ".join(o.get("emailAddress", "?") for o in meta.get("owners", [])) or "shared drive"
+        header = (
+            f"# {name}\n{meta.get('webViewLink', '')}\n"
+            f"modified {meta.get('modifiedTime', '?')}, owner {owner}\n\n"
+        )
         if mime == FOLDER:
             return header + "This is a folder. List it with drive_list."
         if mime in EXPORTS:
@@ -113,7 +118,12 @@ def _clip(text: str) -> str:
 
 def _row(f: dict) -> str:
     kind = "folder" if f["mimeType"] == FOLDER else f["mimeType"].rsplit(".", 1)[-1].rsplit("/", 1)[-1]
-    return f"- {f['name']} [{kind}] id={f['id']} modified={f.get('modifiedTime', '?')[:10]}"
+    # Folders can be shared from several Google accounts; show whose each is.
+    owner = ", ".join(o.get("emailAddress", "?") for o in f.get("owners", [])) or "shared drive"
+    return (
+        f"- {f['name']} [{kind}] id={f['id']} "
+        f"modified={f.get('modifiedTime', '?')[:10]} owner={owner}"
+    )
 
 
 def _text(text: str, is_error: bool = False) -> dict:
