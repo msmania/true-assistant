@@ -18,7 +18,12 @@ docker rm -f "$NAME" >/dev/null 2>&1 || true
 mkdir -p "$DIR/data"
 chown 1000:1000 "$DIR/data"
 
+# The build stamps the image with its commit; pass it on so the bot knows
+# which version it is running.
+VERSION=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE")
+
 docker run -d --name "$NAME" --restart unless-stopped \
+  -e "ASSISTANT_VERSION=$VERSION" \
   --env-file "$DIR/.env" \
   -v "$DIR/data:/data" \
   "$IMAGE" >/dev/null
@@ -28,5 +33,5 @@ docker image prune -f >/dev/null
 # Fail the deploy if the container died right after starting.
 sleep 10
 state=$(docker inspect -f '{{.State.Status}}' "$NAME")
-echo "container $NAME: $state"
+echo "container $NAME: $state, version $VERSION"
 [ "$state" = running ]

@@ -74,7 +74,7 @@ class Bot(discord.Client):
         self._locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def on_ready(self):
-        log.info("logged in as %s", self.user)
+        log.info("logged in as %s, version %s", self.user, self._cfg.version)
 
     async def _target(self, message: discord.Message):
         """Return the channel to answer in, or None to ignore the message."""

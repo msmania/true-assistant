@@ -35,7 +35,12 @@ class Agent:
             system_prompt={
                 "type": "preset",
                 "preset": "claude_code",
-                "append": f"{CONTEXT}\n# Current index.md\n{index or '(empty: no memory files yet)'}",
+                "append": (
+                    f"{CONTEXT}\n# Version\n"
+                    f"You are running commit {self._cfg.version} of "
+                    "https://github.com/msmania/true-assistant.\n"
+                    f"\n# Current index.md\n{index or '(empty: no memory files yet)'}"
+                ),
             },
             mcp_servers={"memory": self._memory_server},
             # No permission prompts inside the workspace; remote writes are held

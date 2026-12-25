@@ -15,6 +15,7 @@ class Config:
     r2_secret_access_key: str
     data_dir: Path
     model: str | None
+    version: str
 
     @property
     def workspace(self) -> Path:
@@ -38,4 +39,5 @@ def load() -> Config:
         r2_secret_access_key=env["R2_SECRET_ACCESS_KEY"],
         data_dir=Path(env.get("DATA_DIR", "/data")),
         model=env.get("CLAUDE_MODEL") or None,
+        version=env.get("ASSISTANT_VERSION") or "unknown",
     )
