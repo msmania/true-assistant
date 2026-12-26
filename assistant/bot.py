@@ -157,13 +157,13 @@ class Bot(discord.Client):
         for chunk in split_message(text):
             await channel.send(chunk)
 
-    async def _job_check(self, channel_id: int, prompt: str) -> str:
+    async def _job_check(self, channel_id: int, prompt: str) -> tuple[str, float | None]:
         """One check of a prompt job: a fresh session, outside the conversation's lock."""
         channel = await self._channel(channel_id)
         reply = await self._agent.ask(
             prompt, None, self._approver(channel), model=self._cfg.job_model
         )
-        return f"{reply.text}\n{reply.footer}" if reply.footer else reply.text
+        return reply.text, reply.total_usd  # a fresh session: its total is this check's cost
 
     async def _job_wake(self, channel_id: int, prompt: str):
         await self.turn(await self._channel(channel_id), prompt)

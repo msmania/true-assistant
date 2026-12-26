@@ -367,7 +367,7 @@ def make_jobs(tmp_path, report="all good"):
 
     async def run_prompt(channel_id, prompt):
         seen["prompts"].append(prompt)
-        return report
+        return report, 0.031
 
     async def wake(channel_id, prompt):
         seen["wakes"].append((channel_id, prompt))
@@ -418,6 +418,7 @@ def test_command_job_runs_posts_and_finishes(tmp_path):
     async def scenario():
         await m._check(job)
         assert job.runs == 1 and job.unseen and "in_progress" in seen["posts"][-1][1]
+        assert "-# command job · no API cost · next check <t:" in seen["posts"][-1][1]
         assert not seen["wakes"] and m.list(7) == [job] and job.next_run > job.deadline - 6 * 3600
         note = m.take_unseen(7)
         assert "in_progress" in note and job.id in note and m.take_unseen(7) == ""
@@ -426,6 +427,7 @@ def test_command_job_runs_posts_and_finishes(tmp_path):
 
     asyncio.run(scenario())
     assert m.list(7) == [] and len(seen["posts"]) == 2
+    assert seen["posts"][-1][1].endswith("-# command job · no API cost · last check")
     channel, wake = seen["wakes"][0]
     assert channel == 7 and "finished after 2 check(s)" in wake and "completed success" in wake
 
@@ -453,7 +455,8 @@ def test_prompt_job_gets_previous_report_and_ends_on_marker(tmp_path):
     job.last_report = "Error rate 2%"
     asyncio.run(m._check(job))
     assert "Check error rates" in seen["prompts"][0] and "Error rate 2%" in seen["prompts"][0]
-    assert seen["posts"][0][1].endswith("Deploy is healthy.") and "JOB_DONE" not in seen["posts"][0][1]
+    assert "Deploy is healthy.\n-# prompt job · 3.1¢ · job total 3.1¢ · last check" in seen["posts"][0][1]
+    assert "JOB_DONE" not in seen["posts"][0][1]
     assert m.list(3) == [] and "finished" in seen["wakes"][0][1]
 
 

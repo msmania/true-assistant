@@ -24,6 +24,7 @@ from pathlib import Path
 
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
+from .agent import _money
 from .approvals import gate
 
 log = logging.getLogger(__name__)
@@ -50,6 +51,22 @@ class Job:
     failures: int = 0
     last_report: str = ""
     unseen: bool = False  # last_report not yet shown to the conversation's session
+    total_usd: float = 0.0  # API cost of this job's checks so far (prompt jobs)
+
+    def footer(self, cost_usd: float | None, ending: str = "") -> str:
+        """The small line under each check: what it cost and when the next one is."""
+        if self.kind == "command":
+            parts = ["command job", "no API cost"]
+        else:
+            parts = ["prompt job"]
+            if cost_usd is not None:
+                parts += [_money(cost_usd), f"job total {_money(self.total_usd)}"]
+        if ending:
+            parts.append(ending)
+        else:
+            next_run = time.time() + self.every_minutes * 60
+            parts.append(f"next check <t:{int(next_run)}:t>")
+        return "-# " + " · ".join(parts)
 
     def announcement(self) -> str:
         """What is posted when the job is created: its kind and exactly what runs."""
@@ -103,7 +120,8 @@ class JobError(ValueError):
 
 # Callbacks the Discord side provides.
 Post = Callable[[int, str], Awaitable[None]]  # (channel_id, text)
-RunPrompt = Callable[[int, str], Awaitable[str]]  # (channel_id, prompt) -> report text
+# (channel_id, prompt) -> (report text, API cost of the check if known)
+RunPrompt = Callable[[int, str], Awaitable[tuple[str, float | None]]]
 Wake = Callable[[int, str], Awaitable[None]]  # (channel_id, prompt): resume the session
 
 
@@ -213,11 +231,13 @@ class JobManager:
 
     async def _check_once(self, job: Job):
         job.runs += 1
+        cost: float | None = None
         if job.kind == "command":
             ok, report = await run_command(job.body, self._cfg.workspace)
             done = ok and bool(job.done_pattern) and re.search(job.done_pattern, report) is not None
         else:
-            report = await self._run_prompt(job.channel_id, prompt_for(job))
+            report, cost = await self._run_prompt(job.channel_id, prompt_for(job))
+            job.total_usd += cost or 0
             ok = True
             done = DONE_MARK in report.splitlines()
             report = "\n".join(l for l in report.splitlines() if l.strip() != DONE_MARK).strip()
@@ -226,18 +246,23 @@ class JobManager:
         job.failures = 0 if ok else job.failures + 1
         job.last_report, job.unseen = _clip(report), True
 
+        how = ""
+        if done:
+            how = "finished"
+        elif job.failures >= MAX_FAILURES:
+            how = f"stopped after {MAX_FAILURES} failed checks in a row"
+        elif time.time() >= job.deadline:
+            how = "stopped at its deadline without finishing"
+
         head = f"**Job `{job.id}`** · check {job.runs} · {job.description}"
         if job.kind == "command":
-            await self._post(job.channel_id, f"{head}\n```\n{_fence(job.last_report) or '(no output)'}\n```")
+            body = f"```\n{_fence(job.last_report) or '(no output)'}\n```"
         else:
-            await self._post(job.channel_id, f"{head}\n{job.last_report or '(no report)'}")
-
-        if done:
-            await self._finish(job, "finished")
-        elif job.failures >= MAX_FAILURES:
-            await self._finish(job, f"stopped after {MAX_FAILURES} failed checks in a row")
-        elif time.time() >= job.deadline:
-            await self._finish(job, "stopped at its deadline without finishing")
+            body = job.last_report or "(no report)"
+        footer = job.footer(cost, "last check" if how else "")
+        await self._post(job.channel_id, f"{head}\n{body}\n{footer}")
+        if how:
+            await self._finish(job, how)
 
     async def _finish(self, job: Job, how: str):
         self._store.jobs.pop(job.id, None)
