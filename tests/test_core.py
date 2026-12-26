@@ -362,8 +362,9 @@ def make_jobs(tmp_path, report="all good"):
     from assistant.jobs import JobManager
     seen = {"posts": [], "wakes": [], "prompts": []}
 
-    async def post(channel_id, text):
+    async def post(channel_id, text, stoppable=True):
         seen["posts"].append((channel_id, text))
+        seen.setdefault("stoppable", []).append(stoppable)
 
     async def run_prompt(channel_id, prompt):
         seen["prompts"].append(prompt)
@@ -427,6 +428,7 @@ def test_command_job_runs_posts_and_finishes(tmp_path):
 
     asyncio.run(scenario())
     assert m.list(7) == [] and len(seen["posts"]) == 2
+    assert seen["stoppable"] == [True, False]  # no Stop Job on a job's last check
     assert seen["posts"][-1][1].endswith("-# command job · no API cost · last check")
     channel, wake = seen["wakes"][0]
     assert channel == 7 and "finished after 2 check(s)" in wake and "completed success" in wake
@@ -464,7 +466,7 @@ def test_job_tools_schema(tmp_path):
     from assistant import jobs
     m, seen = make_jobs(tmp_path)
 
-    async def post(channel_id, text):
+    async def post(channel_id, text, stoppable=True):
         seen["posts"].append((channel_id, text))
 
     captured = {}
@@ -502,7 +504,24 @@ def test_job_posts_carry_close_thread_button():
         async def find(channel_id):
             return channel
         bot._channel = find
-        await bot._post_to(1, "x" * 2500)  # two chunks; the button goes on the last
+        await bot._post_to(1, "x" * 2500)  # two chunks; the buttons go on the last
+        await bot._post_to(1, "last check", stoppable=False)
 
     asyncio.run(scenario())
-    assert [labels for _, labels in channel.sent] == [None, ["Close Thread"]]
+    assert [labels for _, labels in channel.sent] == [
+        None, ["Close Thread", "Stop Job"], ["Close Thread"],
+    ]
+
+
+def test_stop_job_button_stops_only_its_own_job(tmp_path):
+    from assistant.bot import JobView
+    m, _ = make_jobs(tmp_path)
+    mine = m.create(1, "command", "watch", "echo hi", 10)
+    other = m.create(2, "command", "elsewhere", "echo hi", 10)
+    for text in (mine.announcement(), f"**Job `{mine.id}`** · check 3 · watch"):
+        assert JobView.JOB_ID.search(text).group(1) == mine.id
+    assert m.stop_by_person(1, other.id) is None and m.list(2) == [other]  # another thread's job
+    assert m.stop_by_person(1, mine.id) is mine and m.list(1) == []
+    assert m.stop_by_person(1, mine.id) is None  # already stopped
+    note = m.take_unseen(1)
+    assert "stopped background job" in note and mine.id in note and m.take_unseen(1) == ""

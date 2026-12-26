@@ -9,6 +9,7 @@
 
 import asyncio
 import logging
+import re
 from collections import defaultdict
 
 import discord
@@ -97,6 +98,31 @@ class ReplyView(discord.ui.View):
         )
 
 
+class JobView(ReplyView):
+    """The buttons under a background job's post: Close Thread, and Stop Job
+    while the job is running. The job is read from the post itself, so the
+    button keeps working after the bot restarts."""
+
+    JOB_ID = re.compile(r"[Jj]ob `([0-9a-f]+)`")
+
+    def __init__(self, bot: "Bot", stoppable: bool = True):
+        super().__init__(bot, offer_compact=False)
+        if not stoppable:
+            self.remove_item(self.stop_job)
+
+    @discord.ui.button(label="Stop Job", style=discord.ButtonStyle.danger, custom_id="stop_job")
+    async def stop_job(self, interaction: discord.Interaction, button: discord.ui.Button):
+        found = self.JOB_ID.search(interaction.message.content or "")
+        job = found and self._bot.stop_job(interaction.channel.id, found.group(1))
+        # Either way this post's button is spent; Close Thread stays.
+        await interaction.response.edit_message(view=JobView(self._bot, stoppable=False))
+        if job:
+            note = f"Stopped job `{job.id}` ({job.description}) after {job.runs} check(s)."
+        else:
+            note = "That job is not running any more."
+        await interaction.followup.send(note)
+
+
 class ConfirmCloseView(discord.ui.View):
     """Asks before deleting. Only the person who pressed Close Thread sees it."""
 
@@ -141,6 +167,7 @@ class Bot(discord.Client):
 
     async def setup_hook(self):
         self.add_view(ReplyView(self))
+        self.add_view(JobView(self))
         self._job_task = asyncio.create_task(self._run_jobs())
 
     async def _run_jobs(self):
@@ -152,15 +179,18 @@ class Bot(discord.Client):
     async def _channel(self, channel_id: int):
         return self.get_channel(channel_id) or await self.fetch_channel(channel_id)
 
-    async def _post_to(self, channel_id: int, text: str):
-        """Post a background job's message, with Close Thread under it."""
+    async def _post_to(self, channel_id: int, text: str, stoppable: bool = True):
+        """Post a background job's message, with its buttons under it."""
         channel = await self._channel(channel_id)
         chunks = split_message(text)
         for i, chunk in enumerate(chunks):
             if i == len(chunks) - 1:
-                await channel.send(chunk, view=ReplyView(self, offer_compact=False))
+                await channel.send(chunk, view=JobView(self, stoppable))
             else:
                 await channel.send(chunk)
+
+    def stop_job(self, channel_id: int, job_id: str):
+        return self._jobs.stop_by_person(channel_id, job_id)
 
     async def _job_check(self, channel_id: int, prompt: str) -> tuple[str, float | None]:
         """One check of a prompt job: a fresh session, outside the conversation's lock."""

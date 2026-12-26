@@ -119,7 +119,8 @@ class JobError(ValueError):
 
 
 # Callbacks the Discord side provides.
-Post = Callable[[int, str], Awaitable[None]]  # (channel_id, text)
+# (channel_id, text, stoppable): stoppable is False once the job has ended.
+Post = Callable[[int, str, bool], Awaitable[None]]
 # (channel_id, prompt) -> (report text, API cost of the check if known)
 RunPrompt = Callable[[int, str], Awaitable[tuple[str, float | None]]]
 Wake = Callable[[int, str], Awaitable[None]]  # (channel_id, prompt): resume the session
@@ -131,6 +132,8 @@ class JobManager:
         self._store = JobStore(cfg.jobs_file)
         self._post, self._run_prompt, self._wake = post, run_prompt, wake
         self._running: set[str] = set()
+        # Things the conversation's session should hear with the next message.
+        self._notes: dict[int, list[str]] = {}
         self._tasks: set[asyncio.Task] = set()
 
     # ---- used by the tools -------------------------------------------------
@@ -181,6 +184,18 @@ class JobManager:
             log.info("job %s stopped", job_id)
         return job
 
+    def stop_by_person(self, channel_id: int, job_id: str) -> Job | None:
+        """Stop a job from its Stop Job button, and remember to tell the session."""
+        job = self._store.jobs.get(job_id)
+        if job is None or job.channel_id != channel_id:
+            return None
+        self.stop(job_id)
+        self._notes.setdefault(channel_id, []).append(
+            f"The person stopped background job {job.id} ({job.description}) "
+            f"with its Stop Job button, after {job.runs} check(s)."
+        )
+        return job
+
     def stop_channel(self, channel_id: int) -> int:
         """Stop every job of a conversation, e.g. when it is closed."""
         jobs = self._store.for_channel(channel_id)
@@ -191,17 +206,21 @@ class JobManager:
         return len(jobs)
 
     def take_unseen(self, channel_id: int) -> str:
-        """Latest reports the conversation's session has not seen, as a note to
-        put in front of the person's next message."""
+        """What the conversation's session has not seen yet: each job's latest
+        report and any job the person stopped. Goes in front of the person's
+        next message."""
         jobs = [j for j in self._store.for_channel(channel_id) if j.unseen]
-        if not jobs:
+        notes = self._notes.pop(channel_id, [])
+        if not jobs and not notes:
             return ""
         for job in jobs:
             job.unseen = False
-        self._store.save()
+        if jobs:
+            self._store.save()
         lines = [f"- job {j.id} ({j.description}), check {j.runs}:\n{j.last_report}" for j in jobs]
-        return ("[Background jobs in this conversation posted these latest reports since "
-                "your last turn. The person has seen them.]\n" + "\n".join(lines) + "\n\n")
+        lines += [f"- {n}" for n in notes]
+        return ("[Background jobs in this conversation, since your last turn. The person "
+                "has seen all of this.]\n" + "\n".join(lines) + "\n\n")
 
     # ---- scheduler ---------------------------------------------------------
 
@@ -260,7 +279,7 @@ class JobManager:
         else:
             body = job.last_report or "(no report)"
         footer = job.footer(cost, "last check" if how else "")
-        await self._post(job.channel_id, f"{head}\n{body}\n{footer}")
+        await self._post(job.channel_id, f"{head}\n{body}\n{footer}", not how)
         if how:
             await self._finish(job, how)
 
@@ -346,7 +365,7 @@ def build_server(manager: JobManager, channel_id: int, post: Post):
             )
         except JobError as e:
             return _text(str(e), True)
-        await post(channel_id, job.announcement())
+        await post(channel_id, job.announcement(), True)
         return _text(
             f"Started {job.kind} job {job.id}, every {_minutes(job.every_minutes)}. The person "
             "has been shown its kind and exact content. The first check runs within "
