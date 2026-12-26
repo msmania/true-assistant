@@ -10,6 +10,7 @@ dependencies = [
     "discord.py>=2.4",
     "boto3>=1.35",
     "google-auth[requests]>=2.30",
+    "openpyxl>=3.1",
 ]
 
 [project.optional-dependencies]
