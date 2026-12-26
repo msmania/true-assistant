@@ -104,10 +104,18 @@ class Agent:
         if cfg.google_service_account:
             files = drive.Drive.from_key(cfg.google_service_account, cfg.workspace / "drive")
             self._servers["drive"] = drive.build_server(files)
+        # Set by the Discord side: builds the job tools for one conversation.
+        self.job_server = None
         cfg.workspace.mkdir(parents=True, exist_ok=True)
 
-    async def _options(self, session_id: str | None, approve: Approver) -> ClaudeAgentOptions:
+    async def _options(
+        self, session_id: str | None, approve: Approver,
+        channel_id: int | None = None, model: str | None = None,
+    ) -> ClaudeAgentOptions:
         index = await asyncio.to_thread(self._store.read, INDEX_KEY)
+        servers = dict(self._servers)
+        if channel_id is not None and self.job_server:
+            servers["jobs"] = self.job_server(channel_id)
         return ClaudeAgentOptions(
             system_prompt={
                 "type": "preset",
@@ -119,21 +127,24 @@ class Agent:
                     f"\n# Current index.md\n{index or '(empty: no memory files yet)'}"
                 ),
             },
-            mcp_servers=self._servers,
+            mcp_servers=servers,
             # No permission prompts inside the workspace; remote writes are held
             # by the PreToolUse hook until the person approves them.
             permission_mode="bypassPermissions",
             hooks=build_hooks(approve, self._cfg.allow_pr_creation),
             cwd=self._cfg.workspace,
-            model=self._cfg.model,
+            model=model or self._cfg.model,
             resume=session_id,
         )
 
-    async def _run(self, prompt: str, session: Session | None, approve: Approver) -> Reply:
+    async def _run(
+        self, prompt: str, session: Session | None, approve: Approver,
+        channel_id: int | None = None, model: str | None = None,
+    ) -> Reply:
         result: ResultMessage | None = None
         context: int | None = None
         compacted: tuple[int | None, int | None] | None = None
-        options = await self._options(session.id if session else None, approve)
+        options = await self._options(session.id if session else None, approve, channel_id, model)
         async for message in query(prompt=prompt, options=options):
             if isinstance(message, ResultMessage):
                 result = message
@@ -166,13 +177,17 @@ class Agent:
             result.is_error,
         )
 
-    async def ask(self, prompt: str, session: Session | None, approve: Approver) -> Reply:
+    async def ask(
+        self, prompt: str, session: Session | None, approve: Approver,
+        channel_id: int | None = None, model: str | None = None,
+    ) -> Reply:
         """Send one message. Resumes `session` when given; if that transcript
-        is gone (expired or lost with the volume), starts a new session."""
+        is gone (expired or lost with the volume), starts a new session.
+        `channel_id` gives the turn the job tools for that conversation."""
         try:
-            return await self._run(prompt, session, approve)
+            return await self._run(prompt, session, approve, channel_id, model)
         except ClaudeSDKError:
             if session is None:
                 raise
             log.warning("could not resume %s, starting a new session", session.id)
-            return await self._run(prompt, None, approve)
+            return await self._run(prompt, None, approve, channel_id, model)

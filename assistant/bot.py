@@ -13,7 +13,7 @@ from collections import defaultdict
 
 import discord
 
-from . import config
+from . import config, jobs
 from .agent import Agent
 from .approvals import APPROVAL_TIMEOUT
 from .memory import MemoryStore
@@ -130,6 +130,10 @@ class Bot(discord.Client):
         self._agent = Agent(cfg, MemoryStore.from_config(cfg))
         self._sessions = SessionMap(cfg.sessions_file)
         self._locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self._jobs = jobs.JobManager(cfg, self._post_to, self._job_check, self._job_wake)
+        self._agent.job_server = lambda channel_id: jobs.build_server(
+            self._jobs, channel_id, self._post_to
+        )
 
     @property
     def allowed_user_ids(self):
@@ -137,6 +141,32 @@ class Bot(discord.Client):
 
     async def setup_hook(self):
         self.add_view(ReplyView(self))
+        self._job_task = asyncio.create_task(self._run_jobs())
+
+    async def _run_jobs(self):
+        await self.wait_until_ready()
+        await self._jobs.run_forever()
+
+    # ---- what background jobs need from Discord ----------------------------
+
+    async def _channel(self, channel_id: int):
+        return self.get_channel(channel_id) or await self.fetch_channel(channel_id)
+
+    async def _post_to(self, channel_id: int, text: str):
+        channel = await self._channel(channel_id)
+        for chunk in split_message(text):
+            await channel.send(chunk)
+
+    async def _job_check(self, channel_id: int, prompt: str) -> str:
+        """One check of a prompt job: a fresh session, outside the conversation's lock."""
+        channel = await self._channel(channel_id)
+        reply = await self._agent.ask(
+            prompt, None, self._approver(channel), model=self._cfg.job_model
+        )
+        return f"{reply.text}\n{reply.footer}" if reply.footer else reply.text
+
+    async def _job_wake(self, channel_id: int, prompt: str):
+        await self.turn(await self._channel(channel_id), prompt)
 
     async def on_ready(self):
         log.info("logged in as %s, version %s", self.user, self._cfg.version)
@@ -187,12 +217,18 @@ class Bot(discord.Client):
             return
         if prompt == "!compact":
             prompt = COMPACT
+        elif prompt:
+            # Let the session see what its background jobs reported meanwhile.
+            prompt = self._jobs.take_unseen(channel.id) + prompt
         if prompt:
             await self.turn(channel, prompt)
 
     async def close_conversation(self, channel):
         """Delete this conversation's session data and archive its thread."""
         async with self._locks[channel.id]:  # a running turn still writes to the session
+            stopped = self._jobs.stop_channel(channel.id)
+            if stopped:
+                await channel.send(f"Stopped {stopped} background job(s) of this conversation.")
             session = self._sessions.get(channel.id)
             if session is None:
                 note = "There was no saved conversation to delete."
@@ -223,7 +259,9 @@ class Bot(discord.Client):
                 return
             try:
                 async with channel.typing():
-                    reply = await self._agent.ask(prompt, session, self._approver(channel))
+                    reply = await self._agent.ask(
+                        prompt, session, self._approver(channel), channel_id=channel.id
+                    )
             except Exception as e:
                 log.exception("agent run failed")
                 await channel.send(f"Something went wrong: `{type(e).__name__}: {e}`"[:DISCORD_LIMIT])

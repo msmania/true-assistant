@@ -117,6 +117,7 @@ def test_close_waits_for_the_turn_and_deletes_only_its_session(tmp_path, monkeyp
     bot._sessions = SessionMap(tmp_path / "sessions.json")
     bot._sessions.set(2, Session(other))
     bot._locks = defaultdict(asyncio.Lock)
+    bot._jobs = make_jobs(tmp_path)[0]
 
     async def scenario():
         async with bot._locks[1]:  # a first turn, which saves its session at the end
@@ -342,3 +343,141 @@ def test_drive(tmp_path):
     import base64, json
     key = json.dumps({"type": "service_account", "private_key": "a\nb"})
     assert load_key(key) == load_key(base64.b64encode(key.encode()).decode()) == json.loads(key)
+
+
+class JobCfg:
+    job_min_interval_minutes = 1
+    job_default_deadline_hours = 6
+    job_max_deadline_hours = 24
+    job_max_active = 2
+    job_model = None
+
+    def __init__(self, path):
+        self.workspace = path
+        self.jobs_file = path / "jobs.json"
+
+
+def make_jobs(tmp_path, report="all good"):
+    """A JobManager whose Discord side just records what it was asked to do."""
+    from assistant.jobs import JobManager
+    seen = {"posts": [], "wakes": [], "prompts": []}
+
+    async def post(channel_id, text):
+        seen["posts"].append((channel_id, text))
+
+    async def run_prompt(channel_id, prompt):
+        seen["prompts"].append(prompt)
+        return report
+
+    async def wake(channel_id, prompt):
+        seen["wakes"].append((channel_id, prompt))
+
+    return JobManager(JobCfg(tmp_path), post, run_prompt, wake), seen
+
+
+def test_job_limits(tmp_path):
+    from assistant.jobs import JobError
+    m, _ = make_jobs(tmp_path)
+    for kwargs in (
+        dict(kind="cron", every_minutes=5),
+        dict(kind="command", every_minutes=0.5),          # under the minimum interval
+        dict(kind="command", every_minutes=5, deadline_hours=25),
+        dict(kind="command", every_minutes=5, done_pattern="("),
+        dict(kind="prompt", every_minutes=5, done_pattern="x"),
+        dict(kind="command", every_minutes=5, body="git push origin main"),
+        dict(kind="command", every_minutes=5, body="gh pr merge 3"),
+    ):
+        args = dict(description="d", body="echo hi") | kwargs
+        with pytest.raises(JobError):
+            m.create(1, **args)
+    job = m.create(1, "command", "watch", "echo hi", 10)
+    assert round((job.deadline - job.next_run) / 3600) == 6  # default deadline
+    m.create(2, "prompt", "judge", "look at it", 30, 24)
+    with pytest.raises(JobError):  # job_max_active = 2
+        m.create(1, "command", "third", "echo hi", 10)
+    from assistant.jobs import JobManager
+    reloaded = JobManager(JobCfg(tmp_path), None, None, None)
+    assert [j.id for j in reloaded.list(1)] == [job.id]  # survives a restart
+    assert m.stop_channel(1) == 1 and m.list(1) == [] and len(m.list(2)) == 1
+
+
+def test_job_announcement_names_kind_and_content(tmp_path):
+    m, _ = make_jobs(tmp_path)
+    a = m.create(1, "command", "CI run", "gh run view 5 --json status", 10, done_pattern="completed").announcement()
+    assert "command job" in a and "no model call" in a and "gh run view 5 --json status" in a
+    assert "Every 10 min" in a and "completed" in a
+    b = m.create(1, "prompt", "review", "Check the dashboard for anomalies", 30).announcement()
+    assert "prompt job" in b and "model-run check" in b and "Check the dashboard" in b
+
+
+def test_command_job_runs_posts_and_finishes(tmp_path):
+    m, seen = make_jobs(tmp_path)
+    (tmp_path / "state").write_text("in_progress")
+    job = m.create(7, "command", "CI run", "cat state", 1, done_pattern="completed")
+
+    async def scenario():
+        await m._check(job)
+        assert job.runs == 1 and job.unseen and "in_progress" in seen["posts"][-1][1]
+        assert not seen["wakes"] and m.list(7) == [job] and job.next_run > job.deadline - 6 * 3600
+        note = m.take_unseen(7)
+        assert "in_progress" in note and job.id in note and m.take_unseen(7) == ""
+        (tmp_path / "state").write_text("completed success")
+        await m._check(job)
+
+    asyncio.run(scenario())
+    assert m.list(7) == [] and len(seen["posts"]) == 2
+    channel, wake = seen["wakes"][0]
+    assert channel == 7 and "finished after 2 check(s)" in wake and "completed success" in wake
+
+
+def test_command_job_stops_after_repeated_failures_and_at_deadline(tmp_path):
+    m, seen = make_jobs(tmp_path)
+    bad = m.create(1, "command", "broken", "exit 3", 1)
+    late = m.create(2, "command", "slow", "echo waiting", 1)
+    late.deadline = 0  # already past
+
+    async def scenario():
+        for _ in range(3):
+            await m._check(bad)
+        await m._check(late)
+
+    asyncio.run(scenario())
+    assert "exit code 3" in seen["posts"][0][1]
+    assert "3 failed checks" in seen["wakes"][0][1] and "deadline" in seen["wakes"][1][1]
+    assert m.list(1) == [] and m.list(2) == []
+
+
+def test_prompt_job_gets_previous_report_and_ends_on_marker(tmp_path):
+    m, seen = make_jobs(tmp_path, report="Deploy is healthy.\nJOB_DONE")
+    job = m.create(3, "prompt", "deploy health", "Check error rates", 15)
+    job.last_report = "Error rate 2%"
+    asyncio.run(m._check(job))
+    assert "Check error rates" in seen["prompts"][0] and "Error rate 2%" in seen["prompts"][0]
+    assert seen["posts"][0][1].endswith("Deploy is healthy.") and "JOB_DONE" not in seen["posts"][0][1]
+    assert m.list(3) == [] and "finished" in seen["wakes"][0][1]
+
+
+def test_job_tools_schema(tmp_path):
+    from assistant import jobs
+    m, seen = make_jobs(tmp_path)
+
+    async def post(channel_id, text):
+        seen["posts"].append((channel_id, text))
+
+    captured = {}
+    orig = jobs.create_sdk_mcp_server
+    jobs.create_sdk_mcp_server = lambda name, tools=None: captured.update({t.name: t for t in tools})
+    try:
+        jobs.build_server(m, 9, post)
+    finally:
+        jobs.create_sdk_mcp_server = orig
+    assert jobs.build_server(m, 9, post)["type"] == "sdk"
+    run = asyncio.run
+    out = run(captured["job_start"].handler({"kind": "command", "description": "x", "body": "echo 1", "every_minutes": 5}))
+    assert not out["is_error"] and "command job" in seen["posts"][-1][1]
+    assert run(captured["job_start"].handler({"kind": "command", "description": "x", "body": "git push", "every_minutes": 5}))["is_error"]
+    job_id = m.list(9)[0].id
+    assert job_id in run(captured["job_list"].handler({}))["content"][0]["text"]
+    other = m.create(4, "command", "elsewhere", "echo 2", 5)
+    assert run(captured["job_stop"].handler({"job_id": other.id}))["is_error"] and m.list(4)  # not this conversation's
+    assert not run(captured["job_stop"].handler({"job_id": job_id}))["is_error"] and m.list(9) == []
