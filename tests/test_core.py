@@ -348,7 +348,6 @@ def test_drive(tmp_path):
 class JobCfg:
     job_min_interval_minutes = 1
     job_default_deadline_hours = 6
-    job_max_deadline_hours = 24
     job_max_active = 2
     job_model = None
 
@@ -382,7 +381,7 @@ def test_job_limits(tmp_path):
     for kwargs in (
         dict(kind="cron", every_minutes=5),
         dict(kind="command", every_minutes=0.5),          # under the minimum interval
-        dict(kind="command", every_minutes=5, deadline_hours=25),
+        dict(kind="command", every_minutes=5, deadline_hours=-1),
         dict(kind="command", every_minutes=5, done_pattern="("),
         dict(kind="prompt", every_minutes=5, done_pattern="x"),
         dict(kind="command", every_minutes=5, body="git push origin main"),
@@ -402,40 +401,55 @@ def test_job_limits(tmp_path):
     assert m.stop_channel(1) == 1 and m.list(1) == [] and len(m.list(2)) == 1
 
 
-def test_daily_job_keeps_its_clock_time_and_never_expires(tmp_path):
-    import time
+def test_job_schedule_keeps_its_clock_time():
     from datetime import datetime
-    from assistant.jobs import JobError, JobManager, next_daily
+    from assistant.jobs import next_from
 
-    def at(text):
-        return datetime.fromisoformat(text).timestamp()
+    def check(start, zone, every, after, expected):
+        got = next_from(start, zone, every, datetime.fromisoformat(after).timestamp())
+        assert datetime.fromtimestamp(got).astimezone() == datetime.fromisoformat(expected)
 
-    # Later today, exactly now (so tomorrow), and across a UTC date line.
-    assert next_daily("20:00", "Asia/Tokyo", at("2026-12-26T19:59:00+09:00")) == at("2026-12-26T20:00:00+09:00")
-    assert next_daily("20:00", "Asia/Tokyo", at("2026-12-26T20:00:00+09:00")) == at("2026-12-27T20:00:00+09:00")
-    assert next_daily("07:30", "Asia/Tokyo", at("2026-12-26T23:00:00+00:00")) == at("2026-12-28T07:30:00+09:00")
-    # Still 20:00 on the wall after daylight saving time starts: 23 hours later.
-    assert next_daily("20:00", "America/Los_Angeles", at("2027-03-13T20:00:00-08:00")) == at("2027-03-14T20:00:00-07:00")
+    day, la = 1440, "America/Los_Angeles"
+    mon = ("2026-12-28T09:00", "Asia/Tokyo")
+    check(*mon, 7 * day, "2026-12-26T00:00:00+09:00", "2026-12-28T09:00:00+09:00")  # not started yet
+    check(*mon, 7 * day, "2026-12-28T09:00:00+09:00", "2027-01-04T09:00:00+09:00")  # exactly now: the next one
+    check(*mon, 14 * day, "2027-01-05T00:00:00+09:00", "2027-01-11T09:00:00+09:00")  # keeps to its own weeks
+    check(*mon, day, "2026-12-29T23:59:00+00:00", "2026-12-30T09:00:00+09:00")  # UTC is a day behind
+    check(*mon, 90, "2026-12-28T10:31:00+09:00", "2026-12-28T12:00:00+09:00")
+    # Days keep the wall clock when daylight saving time starts; hours keep their length.
+    check("2027-03-13T20:00", la, day, "2027-03-13T20:00:00-08:00", "2027-03-14T20:00:00-07:00")
+    check("2027-03-13T20:00", la, 12 * 60, "2027-03-14T08:00:00-08:00", "2027-03-14T21:00:00-07:00")
 
-    m, seen = make_jobs(tmp_path, report="Feedback\nJOB_DONE")
+
+def test_job_deadlines(tmp_path):
+    import time
+    from assistant.jobs import JobError, JobManager
+    m, seen = make_jobs(tmp_path)
+    week = 7 * 1440
+    tokyo = dict(start_at="2026-12-28T09:00", timezone="Asia/Tokyo")
     for bad in (
-        {"daily_at": "8pm", "timezone": "Asia/Tokyo"},
-        {"daily_at": "24:00", "timezone": "Asia/Tokyo"},
-        {"daily_at": "20:00"},
-        {"daily_at": "20:00", "timezone": "Mars/Base"},
-        {"daily_at": "20:00", "timezone": "../etc"},
-        {"daily_at": "20:00", "timezone": "Asia/Tokyo", "every_minutes": 5},
-        {"daily_at": "20:00", "timezone": "Asia/Tokyo", "deadline_hours": 5},
+        dict(start_at="9am", timezone="Asia/Tokyo"), dict(start_at="2026-12-28T09:00"),
+        dict(timezone="Asia/Tokyo"), dict(start_at="2026-12-28T09:00", timezone="Mars/Base"),
+        dict(start_at="2026-12-28T09:00+09:00", timezone="Asia/Tokyo"),
+        dict(no_deadline=True, deadline_hours=5),
     ):
         with pytest.raises(JobError):
-            m.create(1, "prompt", "feedback", "Give feedback", **bad)
+            m.create(1, "prompt", "d", "b", week, **bad)
 
-    job = m.create(1, "prompt", "feedback", "Give feedback", daily_at="20:00", timezone="Asia/Tokyo")
-    assert job.next_run > time.time()  # waits for its time instead of running at once
-    asyncio.run(m._check(job))
-    assert m.list(1) == [job] and not seen["wakes"]  # neither a deadline nor JOB_DONE ends it
-    assert job.next_run == next_daily("20:00", "Asia/Tokyo", time.time())
-    assert JobManager(JobCfg(tmp_path), None, None, None).list(1) == [job]  # survives a restart
+    weekly = m.create(1, "prompt", "weekly", "b", week, **tokyo)
+    assert weekly.next_run > time.time() and weekly.deadline - weekly.next_run == 10 * week * 60  # default grows
+    endless = m.create(2, "prompt", "endless", "b", week, no_deadline=True, **tokyo)
+    assert endless.deadline is None and "until stopped" in endless.announcement()
+    weekly.deadline = weekly.next_after(time.time()) - 1  # the next check would be too late
+
+    async def scenario():
+        await m._check(weekly)
+        await m._check(endless)
+
+    asyncio.run(scenario())
+    assert "last check" in seen["posts"][0][1] and "deadline" in seen["wakes"][0][1]  # ends now, not a week late
+    assert len(seen["wakes"]) == 1 and endless.next_run > time.time()
+    assert JobManager(JobCfg(tmp_path), None, None, None).list(2) == [endless]  # survives a restart
 
 
 def test_job_announcement_names_kind_and_content(tmp_path):

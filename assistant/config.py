@@ -20,7 +20,6 @@ class Config:
     google_service_account: str | None
     job_min_interval_minutes: float
     job_default_deadline_hours: float
-    job_max_deadline_hours: float
     job_max_active: int
     job_model: str | None
 
@@ -53,7 +52,6 @@ def load() -> Config:
         version=env.get("ASSISTANT_VERSION") or "unknown",
         job_min_interval_minutes=float(env.get("JOB_MIN_INTERVAL_MINUTES") or 1),
         job_default_deadline_hours=float(env.get("JOB_DEFAULT_DEADLINE_HOURS") or 6),
-        job_max_deadline_hours=float(env.get("JOB_MAX_DEADLINE_HOURS") or 24),
         job_max_active=int(env.get("JOB_MAX_ACTIVE") or 5),
         job_model=env.get("JOB_MODEL") or None,
         google_service_account=env.get("GOOGLE_SERVICE_ACCOUNT_JSON") or None,
