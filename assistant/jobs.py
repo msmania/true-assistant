@@ -6,6 +6,9 @@ A job belongs to one conversation and is one of two kinds:
 - prompt:  each check is a fresh, short agent session given the job's
            instructions and the previous check's report.
 
+Either kind runs every N minutes until a deadline, or daily at a clock time in a
+time zone until it is stopped.
+
 Every check is posted to the conversation. When a job finishes, the
 conversation's own session is resumed once with the result. Jobs are kept in a
 file on the volume, so they survive a restart.
@@ -20,7 +23,9 @@ import secrets
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from claude_agent_sdk import create_sdk_mcp_server, tool
 
@@ -36,6 +41,22 @@ MAX_FAILURES = 3  # consecutive failed checks before a job is stopped
 DONE_MARK = "JOB_DONE"  # a prompt job ends its report with this line to finish
 
 
+def next_daily(at: str, timezone: str, after: float) -> float:
+    """The first time strictly after `after` when the clock in `timezone` shows `at`.
+
+    Worked out from the calendar each time, so it neither drifts nor moves by an
+    hour when daylight saving time starts or ends.
+    """
+    zone = ZoneInfo(timezone)
+    hour, minute = map(int, at.split(":"))
+    day = datetime.fromtimestamp(after, zone).date()
+    while True:
+        run = datetime(day.year, day.month, day.day, hour, minute, tzinfo=zone).timestamp()
+        if run > after:
+            return run
+        day += timedelta(days=1)
+
+
 @dataclass
 class Job:
     id: str
@@ -43,8 +64,8 @@ class Job:
     kind: str  # "command" or "prompt"
     description: str
     body: str  # the shell command, or the instructions for each check
-    every_minutes: float
-    deadline: float  # epoch seconds
+    every_minutes: float  # 0 for a daily job
+    deadline: float  # epoch seconds; unused (0) for a daily job
     done_pattern: str = ""  # command jobs: finish when the output matches
     next_run: float = 0.0
     runs: int = 0
@@ -52,6 +73,18 @@ class Job:
     last_report: str = ""
     unseen: bool = False  # last_report not yet shown to the conversation's session
     total_usd: float = 0.0  # API cost of this job's checks so far (prompt jobs)
+    daily_at: str = ""  # "HH:MM" for a daily job, otherwise empty
+    timezone: str = ""  # daily jobs: the IANA time zone of daily_at
+
+    def next_after(self, now: float) -> float:
+        if self.daily_at:
+            return next_daily(self.daily_at, self.timezone, now)
+        return now + self.every_minutes * 60
+
+    def schedule(self) -> str:
+        if self.daily_at:
+            return f"daily at {self.daily_at} {self.timezone}"
+        return f"every {self.every_minutes:g} min"
 
     def footer(self, cost_usd: float | None, ending: str = "") -> str:
         """The small line under each check: what it cost and when the next one is."""
@@ -64,29 +97,29 @@ class Job:
         if ending:
             parts.append(ending)
         else:
-            next_run = time.time() + self.every_minutes * 60
-            parts.append(f"next check <t:{int(next_run)}:t>")
+            style = "f" if self.daily_at else "t"  # a daily job's next check is on another day
+            parts.append(f"next check <t:{int(self.next_after(time.time()))}:{style}>")
         return "-# " + " · ".join(parts)
 
     def announcement(self) -> str:
         """What is posted when the job is created: its kind and exactly what runs."""
+        if self.daily_at:
+            when = f"Daily at {self.daily_at} ({self.timezone}) until stopped. First check <t:{int(self.next_run)}:f>."
+        else:
+            when = f"Every {self.every_minutes:g} min, until <t:{int(self.deadline)}:f> at the latest."
         lines = [
             f"**Background job `{self.id}` started: {self.description}**",
             f"Kind: **{self.kind} job** "
             + ("(a shell command, no model call)" if self.kind == "command" else "(a model-run check)"),
-            f"Every {_minutes(self.every_minutes)}, until <t:{int(self.deadline)}:f> at the latest.",
+            when,
             f"{'Command' if self.kind == 'command' else 'Instructions'}:",
             f"```\n{_fence(self.body[:1200])}\n```",
         ]
         if self.done_pattern:
             lines.append(f"Finishes when the output matches `{self.done_pattern}`.")
-        elif self.kind == "command":
+        elif self.kind == "command" and not self.daily_at:
             lines.append("No finish pattern: it runs until the deadline or until stopped.")
         return "\n".join(lines)
-
-
-def _minutes(m: float) -> str:
-    return f"{m:g} min"
 
 
 def _fence(text: str) -> str:
@@ -140,18 +173,33 @@ class JobManager:
 
     def create(self, channel_id: int, kind: str, description: str, body: str,
                every_minutes: float = 0, deadline_hours: float | None = None,
-               done_pattern: str = "") -> Job:
+               done_pattern: str = "", daily_at: str = "", timezone: str = "") -> Job:
         cfg = self._cfg
         if kind not in ("command", "prompt"):
             raise JobError("kind must be 'command' or 'prompt'")
         if not body.strip() or not description.strip():
             raise JobError("description and body are required")
+        now = time.time()
         every = float(every_minutes or 0)
-        if every < cfg.job_min_interval_minutes:
-            raise JobError(f"every_minutes must be at least {cfg.job_min_interval_minutes:g}")
-        hours = float(deadline_hours or cfg.job_default_deadline_hours)
-        if not 0 < hours <= cfg.job_max_deadline_hours:
-            raise JobError(f"deadline_hours must be at most {cfg.job_max_deadline_hours:g}")
+        if daily_at:
+            if every or deadline_hours or done_pattern:
+                raise JobError("a daily job runs until stopped: it takes no every_minutes, "
+                               "deadline_hours or done_pattern")
+            if not re.fullmatch(r"([01][0-9]|2[0-3]):[0-5][0-9]", daily_at):
+                raise JobError("daily_at must be a 24-hour time such as '20:00'")
+            try:
+                next_run, deadline = next_daily(daily_at, timezone, now), 0.0
+            except (KeyError, ValueError, OSError):  # what ZoneInfo raises for a bad name
+                raise JobError("timezone must be an IANA name such as 'Asia/Tokyo'") from None
+        else:
+            if timezone:
+                raise JobError("timezone is only for daily_at")
+            if every < cfg.job_min_interval_minutes:
+                raise JobError(f"every_minutes must be at least {cfg.job_min_interval_minutes:g}")
+            hours = float(deadline_hours or cfg.job_default_deadline_hours)
+            if not 0 < hours <= cfg.job_max_deadline_hours:
+                raise JobError(f"deadline_hours must be at most {cfg.job_max_deadline_hours:g}")
+            next_run, deadline = now, now + hours * 3600
         if len(self._store.jobs) >= cfg.job_max_active:
             raise JobError(f"{cfg.job_max_active} jobs are already active; stop one first")
         if kind == "command":
@@ -166,12 +214,12 @@ class JobManager:
                 raise JobError(f"done_pattern is not a valid regular expression: {e}") from None
         elif done_pattern:
             raise JobError(f"done_pattern is for command jobs; a prompt job ends with {DONE_MARK}")
-        now = time.time()
         job = Job(secrets.token_hex(2), channel_id, kind, description.strip(), body.strip(),
-                  every, now + hours * 3600, done_pattern, next_run=now)
+                  every, deadline, done_pattern, next_run=next_run,
+                  daily_at=daily_at, timezone=timezone)
         self._store.jobs[job.id] = job
         self._store.save()
-        log.info("job %s created kind=%s every=%sm channel=%s", job.id, kind, every, channel_id)
+        log.info("job %s created kind=%s schedule=%r channel=%s", job.id, kind, job.schedule(), channel_id)
         return job
 
     def list(self, channel_id: int) -> list[Job]:
@@ -245,7 +293,7 @@ class JobManager:
         finally:
             self._running.discard(job.id)
             if job.id in self._store.jobs:
-                job.next_run = time.time() + job.every_minutes * 60
+                job.next_run = job.next_after(time.time())
                 self._store.save()
 
     async def _check_once(self, job: Job):
@@ -258,7 +306,7 @@ class JobManager:
             report, cost = await self._run_prompt(job.channel_id, prompt_for(job))
             job.total_usd += cost or 0
             ok = True
-            done = DONE_MARK in report.splitlines()
+            done = not job.daily_at and DONE_MARK in report.splitlines()
             report = "\n".join(l for l in report.splitlines() if l.strip() != DONE_MARK).strip()
         if job.id not in self._store.jobs:
             return  # stopped while this check was running
@@ -270,7 +318,7 @@ class JobManager:
             how = "finished"
         elif job.failures >= MAX_FAILURES:
             how = f"stopped after {MAX_FAILURES} failed checks in a row"
-        elif time.time() >= job.deadline:
+        elif not job.daily_at and time.time() >= job.deadline:
             how = "stopped at its deadline without finishing"
 
         head = f"**Job `{job.id}`** · check {job.runs} · {job.description}"
@@ -313,14 +361,20 @@ async def run_command(command: str, cwd: Path) -> tuple[bool, str]:
 
 
 def prompt_for(job: Job) -> str:
+    if job.daily_at:
+        ending = "This job runs every day until the person stops it."
+    else:
+        ending = (
+            "If the job's goal has been reached, or it cannot usefully continue, end your "
+            f"reply with a line containing only {DONE_MARK}."
+        )
     return (
         f"You are running check {job.runs} of background job {job.id}: {job.description}.\n"
         "This is a separate short session, not the main conversation. Do only this check.\n\n"
         f"Instructions for each check:\n{job.body}\n\n"
         f"Report from the previous check:\n{job.last_report or '(this is the first check)'}\n\n"
         "Reply with a short report of what you found, for posting in the conversation. "
-        f"If the job's goal has been reached, or it cannot usefully continue, end your "
-        f"reply with a line containing only {DONE_MARK}."
+        + ending
     )
 
 
@@ -338,6 +392,8 @@ def build_server(manager: JobManager, channel_id: int, post: Post):
         "timer with no model call (use it whenever a command's output answers the "
         "question, e.g. `gh run view <id> --json status,conclusion`); kind 'prompt' runs "
         "a fresh short agent session per check (use it only when a check needs judgment). "
+        "Give either every_minutes, for something to watch until it finishes, or daily_at "
+        "with timezone, for a daily task that runs until stopped. "
         "Every check's result is posted to the person. The bot posts the job's kind and "
         "exact command or instructions when it starts, so do not repeat them.",
         {
@@ -347,6 +403,14 @@ def build_server(manager: JobManager, channel_id: int, post: Post):
                 "description": {"type": "string", "description": "A few words naming the job."},
                 "body": {"type": "string", "description": "The shell command, or the instructions for each check."},
                 "every_minutes": {"type": "number", "description": "Minutes between checks."},
+                "daily_at": {
+                    "type": "string",
+                    "description": "Instead of every_minutes: run once a day at this 24-hour time, e.g. '20:00'.",
+                },
+                "timezone": {
+                    "type": "string",
+                    "description": "Required with daily_at: its IANA time zone, e.g. 'Asia/Tokyo'.",
+                },
                 "deadline_hours": {"type": "number", "description": "Stop after this many hours if not finished."},
                 "done_pattern": {
                     "type": "string",
@@ -354,7 +418,7 @@ def build_server(manager: JobManager, channel_id: int, post: Post):
                     "check's output matches it, e.g. '\"status\": ?\"completed\"'.",
                 },
             },
-            "required": ["kind", "description", "body", "every_minutes"],
+            "required": ["kind", "description", "body"],
         },
     )
     async def job_start(args):
@@ -362,22 +426,23 @@ def build_server(manager: JobManager, channel_id: int, post: Post):
             job = manager.create(
                 channel_id, args["kind"], args["description"], args["body"],
                 args.get("every_minutes") or 0, args.get("deadline_hours"), args.get("done_pattern") or "",
+                args.get("daily_at") or "", args.get("timezone") or "",
             )
         except JobError as e:
             return _text(str(e), True)
         await post(channel_id, job.announcement(), True)
+        first = "at that time" if job.daily_at else f"within {TICK_SECONDS} seconds"
         return _text(
-            f"Started {job.kind} job {job.id}, every {_minutes(job.every_minutes)}. The person "
-            "has been shown its kind and exact content. The first check runs within "
-            f"{TICK_SECONDS} seconds."
+            f"Started {job.kind} job {job.id}, {job.schedule()}. The person has been shown "
+            f"its kind and exact content. The first check runs {first}."
         )
 
     @tool("job_list", "List this conversation's background jobs.", {})
     async def job_list(args):
         jobs = manager.list(channel_id)
         rows = [
-            f"- {j.id} [{j.kind}] {j.description}: every {_minutes(j.every_minutes)}, "
-            f"{j.runs} check(s) so far, {max(0, (j.deadline - time.time()) / 3600):.1f} h left"
+            f"- {j.id} [{j.kind}] {j.description}: {j.schedule()}, {j.runs} check(s) so far, "
+            + (f"{max(0, (j.deadline - time.time()) / 3600):.1f} h left" if not j.daily_at else "until stopped")
             for j in jobs
         ]
         return _text("\n".join(rows) or "(no background jobs in this conversation)")

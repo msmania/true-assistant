@@ -402,6 +402,42 @@ def test_job_limits(tmp_path):
     assert m.stop_channel(1) == 1 and m.list(1) == [] and len(m.list(2)) == 1
 
 
+def test_daily_job_keeps_its_clock_time_and_never_expires(tmp_path):
+    import time
+    from datetime import datetime
+    from assistant.jobs import JobError, JobManager, next_daily
+
+    def at(text):
+        return datetime.fromisoformat(text).timestamp()
+
+    # Later today, exactly now (so tomorrow), and across a UTC date line.
+    assert next_daily("20:00", "Asia/Tokyo", at("2026-12-26T19:59:00+09:00")) == at("2026-12-26T20:00:00+09:00")
+    assert next_daily("20:00", "Asia/Tokyo", at("2026-12-26T20:00:00+09:00")) == at("2026-12-27T20:00:00+09:00")
+    assert next_daily("07:30", "Asia/Tokyo", at("2026-12-26T23:00:00+00:00")) == at("2026-12-28T07:30:00+09:00")
+    # Still 20:00 on the wall after daylight saving time starts: 23 hours later.
+    assert next_daily("20:00", "America/Los_Angeles", at("2027-03-13T20:00:00-08:00")) == at("2027-03-14T20:00:00-07:00")
+
+    m, seen = make_jobs(tmp_path, report="Feedback\nJOB_DONE")
+    for bad in (
+        {"daily_at": "8pm", "timezone": "Asia/Tokyo"},
+        {"daily_at": "24:00", "timezone": "Asia/Tokyo"},
+        {"daily_at": "20:00"},
+        {"daily_at": "20:00", "timezone": "Mars/Base"},
+        {"daily_at": "20:00", "timezone": "../etc"},
+        {"daily_at": "20:00", "timezone": "Asia/Tokyo", "every_minutes": 5},
+        {"daily_at": "20:00", "timezone": "Asia/Tokyo", "deadline_hours": 5},
+    ):
+        with pytest.raises(JobError):
+            m.create(1, "prompt", "feedback", "Give feedback", **bad)
+
+    job = m.create(1, "prompt", "feedback", "Give feedback", daily_at="20:00", timezone="Asia/Tokyo")
+    assert job.next_run > time.time()  # waits for its time instead of running at once
+    asyncio.run(m._check(job))
+    assert m.list(1) == [job] and not seen["wakes"]  # neither a deadline nor JOB_DONE ends it
+    assert job.next_run == next_daily("20:00", "Asia/Tokyo", time.time())
+    assert JobManager(JobCfg(tmp_path), None, None, None).list(1) == [job]  # survives a restart
+
+
 def test_job_announcement_names_kind_and_content(tmp_path):
     m, _ = make_jobs(tmp_path)
     a = m.create(1, "command", "CI run", "gh run view 5 --json status", 10, done_pattern="completed").announcement()
