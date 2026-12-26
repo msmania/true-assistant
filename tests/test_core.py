@@ -452,6 +452,37 @@ def test_job_deadlines(tmp_path):
     assert JobManager(JobCfg(tmp_path), None, None, None).list(2) == [endless]  # survives a restart
 
 
+def test_one_time_reminder_posts_once(tmp_path):
+    import time
+    from datetime import datetime, timedelta, timezone
+    from assistant.jobs import JobError
+    m, seen = make_jobs(tmp_path)
+    for bad in (dict(), dict(start_at="2020-01-01T09:00", timezone="Asia/Tokyo")):  # no time; already past
+        with pytest.raises(JobError):
+            m.create(1, "message", "d", "b", **bad)
+
+    soon = datetime.now(timezone.utc) + timedelta(hours=2)
+    due = dict(start_at=soon.strftime("%Y-%m-%dT%H:%M"), timezone="UTC")
+    job = m.create(1, "message", "call", "Call the preschool", **due)
+    assert 0 < soon.timestamp() - job.next_run < 60 and "Once at" in job.announcement()
+    asyncio.run(m._check(job))
+    assert "Call the preschool" in seen["posts"][0][1] and seen["stoppable"] == [False]
+    assert m.list(1) == [] and not seen["wakes"]  # gone, without a model turn
+    assert "Call the preschool" in m.take_unseen(1)
+
+    # If Discord is unreachable it is retried a little later, but not forever.
+    async def down(*args):
+        raise ConnectionError
+
+    m._post = down
+    job = m.create(1, "message", "call", "Call again", **due)
+    asyncio.run(m._check(job))
+    assert m.list(1) == [job] and 0 < job.next_run - time.time() <= 300
+    asyncio.run(m._check(job))
+    asyncio.run(m._check(job))
+    assert m.list(1) == []
+
+
 def test_job_announcement_names_kind_and_content(tmp_path):
     m, _ = make_jobs(tmp_path)
     a = m.create(1, "command", "CI run", "gh run view 5 --json status", 10, done_pattern="completed").announcement()

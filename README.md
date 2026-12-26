@@ -11,7 +11,7 @@ A personal agent on the Claude API, reached through a Discord bot.
 
 - **Google Drive:** optional and read-only, through a service account. The bot reads only the folders you share with that account's email address.
 
-- **Background jobs:** the bot can watch something (a CI run, a deploy) on a timer while the conversation stays free, either with a shell command and no model call, or with a model-run check. A job can repeat at any interval (minutes, daily, weekly), from a given local time if wanted, and stops at a deadline unless told to run until stopped. Every check is posted, and the limits are set by the `JOB_*` variables.
+- **Background jobs:** the bot can watch something (a CI run, a deploy) on a timer while the conversation stays free, either with a shell command and no model call, or with a model-run check. It can also post reminders. A job runs once at a given local time, or repeats at any interval (minutes, daily, weekly) and stops at a deadline unless told to run until stopped. Every check is posted, and the limits are set by the `JOB_*` variables.
 
 Not yet: tasks scheduled for a clock time, calendar, email.
 

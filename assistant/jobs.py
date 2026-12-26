@@ -1,16 +1,17 @@
 """Background jobs: recurring checks that run while the conversation stays free.
 
-A job belongs to one conversation and is one of two kinds:
+A job belongs to one conversation and is one of three kinds:
 
+- message: the bot posts a fixed text, i.e. a reminder. No model call.
 - command: the bot runs a shell command on a timer. No model call.
 - prompt:  each check is a fresh, short agent session given the job's
            instructions and the previous check's report.
 
-Either kind repeats at any interval, optionally from a given local start time (so
+Any kind can run once at a given local time, or repeat at any interval, optionally from a given local start time (so
 "every Monday at 9:00" is a start on a Monday and a one-week interval), until a
 deadline or, if asked for, until it is stopped.
 
-Every check is posted to the conversation. When a job finishes, the
+Every check is posted to the conversation. When a repeating job finishes, the
 conversation's own session is resumed once with the result. Jobs are kept in a
 file on the volume, so they survive a restart.
 """
@@ -42,6 +43,12 @@ MAX_OUTPUT = 1500  # characters of a check's output that are kept and posted
 MAX_FAILURES = 3  # consecutive failed checks before a job is stopped
 DEFAULT_CHECKS = 10  # a job given no deadline gets time for about this many checks
 DAY = 24 * 60  # minutes
+RETRY_MINUTES = 5  # when a one-time job could not be run or posted
+KINDS = {
+    "message": "a reminder, no model call",
+    "command": "a shell command, no model call",
+    "prompt": "a model-run check",
+}
 DONE_MARK = "JOB_DONE"  # a prompt job ends its report with this line to finish
 
 
@@ -80,10 +87,10 @@ def _interval(minutes: float) -> str:
 class Job:
     id: str
     channel_id: int
-    kind: str  # "command" or "prompt"
+    kind: str  # one of KINDS
     description: str
-    body: str  # the shell command, or the instructions for each check
-    every_minutes: float
+    body: str  # the text to post, the shell command, or the instructions for each check
+    every_minutes: float  # 0: run once, at start_at
     deadline: float | None  # epoch seconds; None: runs until stopped
     done_pattern: str = ""  # command jobs: finish when the output matches
     next_run: float = 0.0
@@ -95,7 +102,13 @@ class Job:
     start_at: str = ""  # local time the schedule counts from; empty: from the last check
     timezone: str = ""  # the IANA time zone of start_at
 
+    @property
+    def once(self) -> bool:
+        return not self.every_minutes
+
     def next_after(self, now: float) -> float:
+        if self.once:  # only asked for when its one run failed
+            return now + RETRY_MINUTES * 60
         if self.start_at:
             return next_from(self.start_at, self.timezone, self.every_minutes, now)
         return now + self.every_minutes * 60
@@ -105,6 +118,8 @@ class Job:
         return self.deadline is not None and self.next_after(now) > self.deadline
 
     def schedule(self) -> str:
+        if self.once:
+            return f"once at {self.start_at.replace('T', ' ')} {self.timezone}"
         text = _interval(self.every_minutes)
         if self.start_at:
             text += f" from {self.start_at.replace('T', ' ')} {self.timezone}"
@@ -112,8 +127,8 @@ class Job:
 
     def footer(self, cost_usd: float | None, ending: str = "") -> str:
         """The small line under each check: what it cost and when the next one is."""
-        if self.kind == "command":
-            parts = ["command job", "no API cost"]
+        if self.kind != "prompt":
+            parts = [f"{self.kind} job", "no API cost"]
         else:
             parts = ["prompt job"]
             if cost_usd is not None:
@@ -129,15 +144,16 @@ class Job:
         """What is posted when the job is created: its kind and exactly what runs."""
         schedule = self.schedule()
         until = f"until <t:{int(self.deadline)}:f> at the latest" if self.deadline else "with no deadline, until stopped"
-        when = f"{schedule[0].upper()}{schedule[1:]}, {until}."
-        if self.start_at:
+        when = f"{schedule[0].upper()}{schedule[1:]}" + ("." if self.once else f", {until}.")
+        if self.once:
+            when += f" That is <t:{int(self.next_run)}:f>."
+        elif self.start_at:
             when += f" First check <t:{int(self.next_run)}:f>."
         lines = [
             f"**Background job `{self.id}` started: {self.description}**",
-            f"Kind: **{self.kind} job** "
-            + ("(a shell command, no model call)" if self.kind == "command" else "(a model-run check)"),
+            f"Kind: **{self.kind} job** ({KINDS[self.kind]})",
             when,
-            f"{'Command' if self.kind == 'command' else 'Instructions'}:",
+            {"message": "Text:", "command": "Command:", "prompt": "Instructions:"}[self.kind],
             f"```\n{_fence(self.body[:1200])}\n```",
         ]
         if self.done_pattern:
@@ -201,25 +217,36 @@ class JobManager:
                done_pattern: str = "", start_at: str = "", timezone: str = "",
                no_deadline: bool = False) -> Job:
         cfg = self._cfg
-        if kind not in ("command", "prompt"):
-            raise JobError("kind must be 'command' or 'prompt'")
+        if kind not in KINDS:
+            raise JobError(f"kind must be one of {', '.join(KINDS)}")
         if not body.strip() or not description.strip():
             raise JobError("description and body are required")
         now = time.time()
         every = float(every_minutes or 0)
-        if every < cfg.job_min_interval_minutes:
+        once = every == 0
+        if once and not start_at:
+            raise JobError("give every_minutes to repeat, or start_at and timezone to run once")
+        if not once and every < cfg.job_min_interval_minutes:
             raise JobError(f"every_minutes must be at least {cfg.job_min_interval_minutes:g}")
         next_run = now
         if start_at or timezone:
             try:
-                if datetime.fromisoformat(start_at).tzinfo:
+                start = datetime.fromisoformat(start_at)
+                if start.tzinfo:
                     raise ValueError("start_at has its own offset")
-                # A start in the past is fine: the job joins its schedule at the next run.
-                next_run = next_from(start_at, timezone, every, now)
+                if once:
+                    next_run = start.replace(tzinfo=ZoneInfo(timezone)).timestamp()
+                else:
+                    # A start in the past is fine: the job joins its schedule at the next run.
+                    next_run = next_from(start_at, timezone, every, now)
             except (KeyError, ValueError, OSError, OverflowError):  # KeyError: unknown zone
                 raise JobError("start_at must be a local time such as '2026-12-28T09:00', and "
                                "timezone an IANA name such as 'Asia/Tokyo'") from None
-        if no_deadline:
+            if next_run <= now:
+                raise JobError(f"{start_at} {timezone} is already past; a one-time job needs a future time")
+        if once:
+            deadline = None
+        elif no_deadline:
             if deadline_hours:
                 raise JobError("give deadline_hours or no_deadline, not both")
             deadline = None
@@ -241,7 +268,7 @@ class JobManager:
             except re.error as e:
                 raise JobError(f"done_pattern is not a valid regular expression: {e}") from None
         elif done_pattern:
-            raise JobError(f"done_pattern is for command jobs; a prompt job ends with {DONE_MARK}")
+            raise JobError("done_pattern is for command jobs")
         job = Job(secrets.token_hex(2), channel_id, kind, description.strip(), body.strip(),
                   every, deadline, done_pattern, next_run=next_run,
                   start_at=start_at, timezone=timezone)
@@ -318,6 +345,8 @@ class JobManager:
         except Exception:
             log.exception("job %s check crashed", job.id)
             job.failures += 1
+            if job.once and job.runs >= MAX_FAILURES:
+                self.stop(job.id)
         finally:
             self._running.discard(job.id)
             if job.id in self._store.jobs:
@@ -330,6 +359,8 @@ class JobManager:
         if job.kind == "command":
             ok, report = await run_command(job.body, self._cfg.workspace)
             done = ok and bool(job.done_pattern) and re.search(job.done_pattern, report) is not None
+        elif job.kind == "message":
+            ok, report, done = True, job.body, False
         else:
             report, cost = await self._run_prompt(job.channel_id, prompt_for(job))
             job.total_usd += cost or 0
@@ -342,7 +373,7 @@ class JobManager:
         job.last_report, job.unseen = _clip(report), True
 
         how = ""
-        if done:
+        if done or job.once:
             how = "finished"
         elif job.failures >= MAX_FAILURES:
             how = f"stopped after {MAX_FAILURES} failed checks in a row"
@@ -363,6 +394,12 @@ class JobManager:
         self._store.jobs.pop(job.id, None)
         self._store.save()
         log.info("job %s %s after %d checks", job.id, how, job.runs)
+        if job.once:
+            # Its one post says it all: no model turn, just tell the session later.
+            self._notes.setdefault(job.channel_id, []).append(
+                f"one-time job {job.id} ({job.description}) ran:\n{job.last_report}"
+            )
+            return
         await self._wake(
             job.channel_id,
             f"[Background job {job.id} ({job.description}) {how} after {job.runs} check(s). "
@@ -410,22 +447,24 @@ def build_server(manager: JobManager, channel_id: int, post: Post):
 
     @tool(
         "job_start",
-        "Start a background job in this conversation: a recurring check that runs while "
-        "the conversation stays free. kind 'command' runs a read-only shell command on a "
+        "Start a background job in this conversation: something that runs later or repeatedly "
+        "while the conversation stays free. kind 'message' posts the body as it is, for "
+        "reminders, with no model call; kind 'command' runs a read-only shell command on a "
         "timer with no model call (use it whenever a command's output answers the "
         "question, e.g. `gh run view <id> --json status,conclusion`); kind 'prompt' runs "
         "a fresh short agent session per check (use it only when a check needs judgment). "
         "To run at a clock time, give start_at and timezone: 'every Monday at 9:00' is a "
-        "start_at on a Monday at 09:00 with an interval of one week. "
+        "start_at on a Monday at 09:00 with an interval of one week. To run only once, give "
+        "start_at and leave out every_minutes. "
         "Every check's result is posted to the person. The bot posts the job's kind and "
         "exact command or instructions when it starts, so do not repeat them.",
         {
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["command", "prompt"]},
+                "kind": {"type": "string", "enum": list(KINDS)},
                 "description": {"type": "string", "description": "A few words naming the job."},
-                "body": {"type": "string", "description": "The shell command, or the instructions for each check."},
-                "every_minutes": {"type": "number", "description": "Minutes between checks, as long as needed: 1440 is a day, 10080 a week."},
+                "body": {"type": "string", "description": "The text to post, the shell command, or the instructions for each check."},
+                "every_minutes": {"type": "number", "description": "Minutes between checks, as long as needed: 1440 is a day, 10080 a week. Omit to run once."},
                 "start_at": {
                     "type": "string",
                     "description": "Local date and time of the first check, e.g. '2026-12-28T09:00'; later "
@@ -450,7 +489,7 @@ def build_server(manager: JobManager, channel_id: int, post: Post):
                     "check's output matches it, e.g. '\"status\": ?\"completed\"'.",
                 },
             },
-            "required": ["kind", "description", "body", "every_minutes"],
+            "required": ["kind", "description", "body"],
         },
     )
     async def job_start(args):
@@ -474,7 +513,7 @@ def build_server(manager: JobManager, channel_id: int, post: Post):
         jobs = manager.list(channel_id)
         rows = [
             f"- {j.id} [{j.kind}] {j.description}: {j.schedule()}, {j.runs} check(s) so far, "
-            + (f"{max(0, (j.deadline - time.time()) / 3600):.1f} h left" if j.deadline else "until stopped")
+            + (f"{max(0, (j.deadline - time.time()) / 3600):.1f} h left" if j.deadline else "not run yet" if j.once else "until stopped")
             for j in jobs
         ]
         return _text("\n".join(rows) or "(no background jobs in this conversation)")
