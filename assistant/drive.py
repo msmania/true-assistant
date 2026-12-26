@@ -8,6 +8,9 @@ service account; listings show each file's owner. Nothing here can change Drive.
 
 import asyncio
 import base64
+import csv
+import datetime
+import io
 import json
 import re
 from pathlib import Path
@@ -24,9 +27,11 @@ MAX_DOWNLOAD = 25 * 1024 * 1024
 # Google's own formats have no bytes to download; export them as text.
 EXPORTS = {
     "application/vnd.google-apps.document": ("text/markdown", "Markdown"),
-    "application/vnd.google-apps.spreadsheet": ("text/csv", "CSV, first sheet only"),
     "application/vnd.google-apps.presentation": ("text/plain", "plain text"),
 }
+# Drive's CSV export has only the first tab, so fetch a workbook and convert it.
+SHEET = "application/vnd.google-apps.spreadsheet"
+XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 _TEXT_TYPES = re.compile(r"^(text/|application/(json|xml|x-yaml|javascript)$)")
 
 
@@ -94,6 +99,9 @@ class Drive:
         )
         if mime == FOLDER:
             return header + "This is a folder. List it with drive_list."
+        if mime == SHEET:
+            body = self._get(f"{API}/{file_id}/export", mimeType=XLSX).content
+            return header + _tabs_as_csv(body)
         if mime in EXPORTS:
             export_mime, label = EXPORTS[mime]
             text = self._get(f"{API}/{file_id}/export", mimeType=export_mime).text
@@ -110,10 +118,39 @@ class Drive:
         return header + f"Not a text file ({mime}). Saved a copy to {path}; read it from there."
 
 
-def _clip(text: str) -> str:
-    if len(text) <= MAX_TEXT:
+def _clip(text: str, limit: int = MAX_TEXT) -> str:
+    if len(text) <= limit:
         return text
-    return text[:MAX_TEXT] + f"\n\n[cut: {len(text) - MAX_TEXT} more characters not shown]"
+    return text[:limit] + f"\n\n[cut: {len(text) - limit} more characters not shown]"
+
+
+def _tabs_as_csv(workbook: bytes) -> str:
+    """Every tab of an exported Google Sheet as CSV, with formulas as values."""
+    from openpyxl import load_workbook
+
+    tabs = load_workbook(io.BytesIO(workbook), data_only=True).worksheets
+    parts = [f"(exported as CSV, {len(tabs)} tab(s): {', '.join(t.title for t in tabs)})"]
+    for tab in tabs:
+        rows = [[_cell(v) for v in row] for row in tab.iter_rows(values_only=True)]
+        # Formatted but empty cells count as used, so drop them from the end.
+        for row in rows:
+            while row and row[-1] == "":
+                row.pop()
+        while rows and not rows[-1]:
+            rows.pop()
+        out = io.StringIO()
+        csv.writer(out, lineterminator="\n").writerows(rows)
+        # An equal share for each tab, so a long one cannot push out the others.
+        parts.append(f"## Tab: {tab.title}\n{_clip(out.getvalue(), MAX_TEXT // len(tabs))}")
+    return "\n\n".join(parts)
+
+
+def _cell(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, datetime.datetime) and value.time() == datetime.time():
+        return value.date().isoformat()  # a date-only cell also arrives as a datetime
+    return str(value)
 
 
 def _row(f: dict) -> str:
@@ -163,7 +200,7 @@ def build_server(drive: Drive):
     @tool(
         "drive_read",
         "Read one Drive file by id. Google Docs come back as Markdown, Sheets "
-        "as CSV, text files as text; other files are saved into the workspace.",
+        "as CSV with every tab, text files as text; other files are saved into the workspace.",
         {"file_id": str},
     )
     async def drive_read(args):

@@ -306,12 +306,15 @@ class FakeDriveHTTP:
             "doc1": {"id": "doc1", "name": "Plan", "mimeType": "application/vnd.google-apps.document",
                      "owners": [{"emailAddress": "a@example.com"}]},
             "txt1": {"id": "txt1", "name": "notes.txt", "mimeType": "text/plain", "size": "5"},
+            "sheet1": {"id": "sheet1", "name": "Costs", "mimeType": "application/vnd.google-apps.spreadsheet"},
             "pdf1": {"id": "pdf1", "name": "a/b.pdf", "mimeType": "application/pdf", "size": "4"},
         }
         if fid == "":
             r._json = {"files": list(metas.values())}
         elif fid == "doc1/export":
             r.text = "# Plan\nbody"
+        elif fid == "sheet1/export":
+            r.content = self.workbook
         elif fid == "missing":
             r.status_code = 404
         elif params.get("alt") == "media":
@@ -321,11 +324,33 @@ class FakeDriveHTTP:
         return r
 
 
+def test_drive_reads_every_tab(tmp_path, monkeypatch):
+    import datetime, io
+    from openpyxl import Workbook
+    from assistant import drive
+    wb = Workbook()
+    wb.active.title = "Log"
+    for _ in range(100):
+        wb.active.append(["a long first tab"])
+    tab = wb.create_sheet("Portfolio")
+    tab.append(["Date", "Note", "Total", None])
+    tab.append([datetime.datetime(2026, 9, 1), "cash, stocks", 12.5])
+    tab.cell(50, 1).number_format = "0.00"  # formatted but empty
+    buf = io.BytesIO()
+    wb.save(buf)
+    http = FakeDriveHTTP()
+    http.workbook = buf.getvalue()
+    monkeypatch.setattr(drive, "MAX_TEXT", 400)
+    out = drive.Drive(http, tmp_path).read("sheet1")
+    assert "2 tab(s): Log, Portfolio" in out and "[cut: " in out
+    assert out.endswith('## Tab: Portfolio\nDate,Note,Total\n2026-09-01,"cash, stocks",12.5\n')
+
+
 def test_drive(tmp_path):
     from assistant.drive import Drive, DriveError, load_key
     http = FakeDriveHTTP()
     d = Drive(http, tmp_path / "drive")
-    assert [f["id"] for f in d.search("it's")] == ["doc1", "txt1", "pdf1"]
+    assert [f["id"] for f in d.search("it's")] == ["doc1", "txt1", "sheet1", "pdf1"]
     assert "it\\'s" in http.calls[-1][1]["q"] and "trashed = false" in http.calls[-1][1]["q"]
     d.list(None)
     assert "sharedWithMe" in http.calls[-1][1]["q"]
