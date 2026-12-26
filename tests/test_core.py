@@ -484,3 +484,25 @@ def test_job_tools_schema(tmp_path):
     other = m.create(4, "command", "elsewhere", "echo 2", 5)
     assert run(captured["job_stop"].handler({"job_id": other.id}))["is_error"] and m.list(4)  # not this conversation's
     assert not run(captured["job_stop"].handler({"job_id": job_id}))["is_error"] and m.list(9) == []
+
+
+def test_job_posts_carry_close_thread_button():
+    from assistant.bot import Bot
+
+    class Channel:
+        sent = []
+
+        async def send(self, text, view=None):
+            self.sent.append((text, [c.label for c in view.children] if view else None))
+
+    channel = Channel()
+    bot = Bot.__new__(Bot)  # no Discord connection
+
+    async def scenario():
+        async def find(channel_id):
+            return channel
+        bot._channel = find
+        await bot._post_to(1, "x" * 2500)  # two chunks; the button goes on the last
+
+    asyncio.run(scenario())
+    assert [labels for _, labels in channel.sent] == [None, ["Close Thread"]]

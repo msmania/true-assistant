@@ -153,9 +153,14 @@ class Bot(discord.Client):
         return self.get_channel(channel_id) or await self.fetch_channel(channel_id)
 
     async def _post_to(self, channel_id: int, text: str):
+        """Post a background job's message, with Close Thread under it."""
         channel = await self._channel(channel_id)
-        for chunk in split_message(text):
-            await channel.send(chunk)
+        chunks = split_message(text)
+        for i, chunk in enumerate(chunks):
+            if i == len(chunks) - 1:
+                await channel.send(chunk, view=ReplyView(self, offer_compact=False))
+            else:
+                await channel.send(chunk)
 
     async def _job_check(self, channel_id: int, prompt: str) -> tuple[str, float | None]:
         """One check of a prompt job: a fresh session, outside the conversation's lock."""
