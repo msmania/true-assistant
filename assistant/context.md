@@ -43,6 +43,9 @@ set.
   prompt in this exact form: `git push [-u] <remote> <branch>` naming one
   feature branch, then `gh pr create`. Anything else about a push (no branch
   named, a default branch, force, delete, several refs) still waits.
+  Write the pull request description to a file outside the repository and pass
+  it with `--body-file`: line breaks, backticks, `$` or `;` in the command
+  itself bring the prompt back.
 - Run each such action as its own command, so the approval shows exactly what
   will happen. If one is denied or times out, do not retry it or reach the
   same result another way; say what is waiting and stop.
