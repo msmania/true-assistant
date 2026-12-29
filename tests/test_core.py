@@ -147,6 +147,17 @@ def test_split_message():
     assert "\n".join(chunks) == text
     assert [len(c) for c in split_message("y" * 4500)] == [2000, 2000, 500]
 
+    # A block that fits in one message is not cut; a longer one is closed and reopened.
+    short = "```bash\n" + "\n".join(["# comment"] * 100) + "\n```"
+    assert split_message("x" * 1500 + "\n" + short + "\nend") == ["x" * 1500, short + "\nend"]
+    code = "\n".join(f"  line {i}" + "\n" * (i % 3) for i in range(500)) + "\n" + "z" * 5000
+    chunks = split_message(f"intro\n```py\n{code}\n```\nafter")
+    assert all(len(c) <= 2000 and c.count("```") == 2 for c in chunks)
+    inside = [c.split("```py\n")[1].split("\n```")[0] for c in chunks]
+    assert "".join(inside).replace("\n", "") == code.replace("\n", "")
+    # A label too long for one message must not loop forever.
+    assert all(len(c) <= 2000 for c in split_message("```" + "x" * 5000))
+
 
 @pytest.mark.parametrize("command", [
     "git push",

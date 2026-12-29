@@ -27,18 +27,52 @@ COMPACT = "/compact"  # the SDK's own command: replace the history with a summar
 COMPACT_BUTTON_TOKENS = 50_000
 
 
+FENCE = re.compile(r"^ {0,3}(```[\w+#.-]{0,20})[^`\n]*$", re.MULTILINE)
+CLOSE = "\n```"
+
+
+def _open_fence(text: str) -> re.Match | None:
+    """The line that starts a code block still open at the end of text."""
+    fence = None
+    for m in FENCE.finditer(text):
+        if fence is None:
+            fence = m
+        elif m[1] == "```":
+            fence = None
+    return fence
+
+
 def split_message(text: str, limit: int = DISCORD_LIMIT) -> list[str]:
-    """Split text into chunks Discord accepts, preferring line breaks."""
+    """Split text into chunks Discord accepts, preferring line breaks.
+
+    A code block moves to the next chunk whole when it fits there. Otherwise it
+    is closed and reopened, since Discord shows half a block as plain text.
+    """
     chunks = []
     while len(text) > limit:
-        cut = text.rfind("\n", 0, limit)
-        if cut <= 0:
-            cut = limit
-        chunks.append(text[:cut])
-        text = text[cut:].lstrip("\n")
+        start = FENCE.match(text)
+        floor = start.end() + 1 if start else 0  # past a reopened fence, so every pass moves on
+        for room in (limit, limit - len(CLOSE)):
+            cut = text.rfind("\n", floor, room)
+            if cut <= 0:
+                cut = room
+            fence = _open_fence(text[:cut])
+            if not fence:
+                break
+        if fence and fence.start() > 0:
+            end = text.find(CLOSE, fence.end())
+            fits = end != -1 and end + len(CLOSE) - fence.start() <= limit
+            if fits or cut <= fence.end():
+                cut, fence = fence.start(), None
+        if fence:
+            chunks.append(text[:cut] + CLOSE)
+            text = f"{fence[1]}\n{text[cut:].removeprefix(chr(10))}"
+        else:
+            chunks.append(text[:cut].rstrip("\n"))
+            text = text[cut:].lstrip("\n")
     if text:
         chunks.append(text)
-    return chunks
+    return [c for c in chunks if c.strip()]
 
 
 class ApprovalView(discord.ui.View):
