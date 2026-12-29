@@ -23,6 +23,10 @@ log = logging.getLogger(__name__)
 
 CONTEXT = (Path(__file__).parent / "context.md").read_text()
 
+# The SDK ends the turn when one message is larger than this. Its default of
+# 1 MB is too small for a tool result that holds an image, which is sent as text.
+MAX_MESSAGE_BYTES = 20 * 1024 * 1024
+
 
 @dataclass
 class Reply:
@@ -135,6 +139,7 @@ class Agent:
             cwd=self._cfg.workspace,
             model=model or self._cfg.model,
             resume=session_id,
+            max_buffer_size=MAX_MESSAGE_BYTES,
         )
 
     async def _run(
