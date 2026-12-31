@@ -25,6 +25,7 @@ DISCORD_LIMIT = 2000
 COMPACT = "/compact"  # the SDK's own command: replace the history with a summary
 # Offer the Compact button once a thread is at least this many tokens.
 COMPACT_BUTTON_TOKENS = 50_000
+READ_ONLY_NOTE = "This bot is in read-only mode, so that is switched off."
 
 
 FENCE = re.compile(r"^ {0,3}(```[\w+#.-]{0,20})[^`\n]*$", re.MULTILINE)
@@ -146,6 +147,9 @@ class JobView(ReplyView):
 
     @discord.ui.button(label="Stop Job", style=discord.ButtonStyle.danger, custom_id="stop_job")
     async def stop_job(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if self._bot.read_only:
+            await interaction.response.send_message(READ_ONLY_NOTE, ephemeral=True)
+            return
         found = self.JOB_ID.search(interaction.message.content or "")
         job = found and self._bot.stop_job(interaction.channel.id, found.group(1))
         # Either way this post's button is spent; Close Thread stays.
@@ -188,12 +192,17 @@ class Bot(discord.Client):
         super().__init__(intents=intents)
         self._cfg = cfg
         self._agent = Agent(cfg, MemoryStore.from_config(cfg))
-        self._sessions = SessionMap(cfg.sessions_file)
+        self._sessions = SessionMap(cfg.sessions_file, cfg.read_only)
         self._locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._jobs = jobs.JobManager(cfg, self._post_to, self._job_check, self._job_wake)
-        self._agent.job_server = lambda channel_id: jobs.build_server(
-            self._jobs, channel_id, self._post_to
-        )
+        if not cfg.read_only:  # read-only mode offers no job tools
+            self._agent.job_server = lambda channel_id: jobs.build_server(
+                self._jobs, channel_id, self._post_to
+            )
+
+    @property
+    def read_only(self) -> bool:
+        return self._cfg.read_only
 
     @property
     def allowed_user_ids(self):
@@ -202,7 +211,8 @@ class Bot(discord.Client):
     async def setup_hook(self):
         self.add_view(ReplyView(self))
         self.add_view(JobView(self))
-        self._job_task = asyncio.create_task(self._run_jobs())
+        if not self.read_only:  # saved jobs stay as they are, and do not run
+            self._job_task = asyncio.create_task(self._run_jobs())
 
     async def _run_jobs(self):
         await self.wait_until_ready()
@@ -239,6 +249,11 @@ class Bot(discord.Client):
 
     async def on_ready(self):
         log.info("logged in as %s, version %s", self.user, self._cfg.version)
+        if self.read_only:
+            log.warning(
+                "READ-ONLY MODE: model=%s; memory, files, GitHub, jobs and saved "
+                "conversations will not be changed", self._cfg.model or "default",
+            )
 
     async def _target(self, message: discord.Message):
         """Return the channel to answer in, or None to ignore the message."""
@@ -286,7 +301,7 @@ class Bot(discord.Client):
             return
         if prompt == "!compact":
             prompt = COMPACT
-        elif prompt:
+        elif prompt and not self.read_only:
             # Let the session see what its background jobs reported meanwhile.
             prompt = self._jobs.take_unseen(channel.id) + prompt
         if prompt:
@@ -294,6 +309,9 @@ class Bot(discord.Client):
 
     async def close_conversation(self, channel):
         """Delete this conversation's session data and archive its thread."""
+        if self.read_only:
+            await channel.send(READ_ONLY_NOTE)
+            return
         async with self._locks[channel.id]:  # a running turn still writes to the session
             stopped = self._jobs.stop_channel(channel.id)
             if stopped:
@@ -329,7 +347,8 @@ class Bot(discord.Client):
             try:
                 async with channel.typing():
                     reply = await self._agent.ask(
-                        prompt, session, self._approver(channel), channel_id=channel.id
+                        prompt, session, self._approver(channel), channel_id=channel.id,
+                        fork=self._sessions.must_fork(session),
                     )
             except Exception as e:
                 log.exception("agent run failed")
@@ -354,11 +373,15 @@ class Bot(discord.Client):
                 # its own gets the note after its answer.
                 text = reply.compaction_note if prompt == COMPACT else f"{text}\n\n{reply.compaction_note}"
             chunks = split_message(text)
-            if reply.footer:
-                if len(chunks[-1]) + len(reply.footer) + 1 <= DISCORD_LIMIT:
-                    chunks[-1] += "\n" + reply.footer
+            footer = reply.footer
+            if self.read_only:  # make a test reply impossible to mistake for a real one
+                mark = f"read-only · {self._cfg.model or 'default model'}"
+                footer = f"{footer} · {mark}" if footer else f"-# {mark}"
+            if footer:
+                if len(chunks[-1]) + len(footer) + 1 <= DISCORD_LIMIT:
+                    chunks[-1] += "\n" + footer
                 else:
-                    chunks.append(reply.footer)
+                    chunks.append(footer)
             offer_compact = (reply.context_tokens or 0) >= COMPACT_BUTTON_TOKENS
             for i, chunk in enumerate(chunks):
                 if i == len(chunks) - 1:

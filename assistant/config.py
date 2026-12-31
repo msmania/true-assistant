@@ -22,6 +22,7 @@ class Config:
     job_default_deadline_hours: float
     job_max_active: int
     job_model: str | None
+    read_only: bool
 
     @property
     def workspace(self) -> Path:
@@ -55,5 +56,6 @@ def load() -> Config:
         job_max_active=int(env.get("JOB_MAX_ACTIVE") or 5),
         job_model=env.get("JOB_MODEL") or None,
         google_service_account=env.get("GOOGLE_SERVICE_ACCOUNT_JSON") or None,
+        read_only=env.get("READ_ONLY", "").strip().lower() in ("1", "true", "yes", "on"),
         allow_pr_creation=env.get("ALLOW_PR_CREATION", "").strip().lower() in ("1", "true", "yes", "on"),
     )

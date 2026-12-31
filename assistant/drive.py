@@ -48,12 +48,12 @@ def load_key(value: str) -> dict:
 
 
 class Drive:
-    def __init__(self, session, downloads: Path):
+    def __init__(self, session, downloads: Path | None):
         self._http = session
         self._downloads = downloads
 
     @classmethod
-    def from_key(cls, key: str, downloads: Path) -> "Drive":
+    def from_key(cls, key: str, downloads: Path | None) -> "Drive":
         from google.auth.transport.requests import AuthorizedSession
         from google.oauth2 import service_account
 
@@ -112,6 +112,8 @@ class Drive:
         if _TEXT_TYPES.match(mime):
             return header + _clip(body.decode("utf-8", errors="replace"))
         # PDFs, images, Office files: save a copy the agent can open itself.
+        if self._downloads is None:
+            return header + f"Not a text file ({mime}), and read-only mode cannot save a copy to open."
         self._downloads.mkdir(parents=True, exist_ok=True)
         path = self._downloads / re.sub(r"[^\w.\- ]", "_", name)
         path.write_bytes(body)

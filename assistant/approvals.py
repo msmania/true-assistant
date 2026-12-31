@@ -12,6 +12,8 @@ from collections.abc import Awaitable, Callable
 
 from claude_agent_sdk import HookMatcher
 
+from . import readonly
+
 # Seconds to wait for a decision before treating it as "no".
 APPROVAL_TIMEOUT = 15 * 60
 
@@ -117,8 +119,20 @@ def gate(tool_name: str, tool_input: dict, allow_pr_creation: bool = False) -> t
     return None
 
 
-def build_hooks(approve: Approver, allow_pr_creation: bool = False) -> dict:
+def build_hooks(approve: Approver, allow_pr_creation: bool = False, read_only: bool = False) -> dict:
     async def pre_tool_use(hook_input, tool_use_id, context):
+        if read_only:
+            # Nothing is asked of the person: a write is simply refused.
+            reason = readonly.deny_reason(hook_input["tool_name"], hook_input.get("tool_input") or {})
+            if reason is None:
+                return {}
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": reason,
+                }
+            }
         hit = gate(
             hook_input["tool_name"], hook_input.get("tool_input") or {}, allow_pr_creation
         )

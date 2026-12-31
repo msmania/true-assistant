@@ -37,8 +37,10 @@ def delete_session_data(session_id: str) -> None:
 
 
 class SessionMap:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, read_only: bool = False):
         self._path = path
+        self._read_only = read_only
+        self._saved: set[str] = set()  # ids that came from the file
         self._map: dict[str, Session] = {}
         if path.exists():
             # Files written before costs were recorded hold a bare session id.
@@ -46,6 +48,12 @@ class SessionMap:
                 channel: Session(v) if isinstance(v, str) else Session(**v)
                 for channel, v in json.loads(path.read_text()).items()
             }
+            self._saved = {s.id for s in self._map.values()}
+
+    def must_fork(self, session: Session | None) -> bool:
+        """In read-only mode a conversation saved on disk is continued in a
+        copy; one started during this run is simply continued."""
+        return self._read_only and session is not None and session.id in self._saved
 
     def get(self, channel_id: int) -> Session | None:
         return self._map.get(str(channel_id))
@@ -60,6 +68,8 @@ class SessionMap:
             self._save()
 
     def _save(self) -> None:
+        if self._read_only:
+            return  # changes stay in memory and are gone at restart
         tmp = self._path.with_suffix(".tmp")
         tmp.write_text(json.dumps({c: asdict(s) for c, s in self._map.items()}, indent=1))
         os.replace(tmp, self._path)

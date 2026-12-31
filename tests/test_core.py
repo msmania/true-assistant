@@ -118,6 +118,7 @@ def test_close_waits_for_the_turn_and_deletes_only_its_session(tmp_path, monkeyp
     bot._sessions.set(2, Session(other))
     bot._locks = defaultdict(asyncio.Lock)
     bot._jobs = make_jobs(tmp_path)[0]
+    bot._cfg = type("Cfg", (), {"read_only": False})()
 
     async def scenario():
         async with bot._locks[1]:  # a first turn, which saves its session at the end
@@ -642,3 +643,102 @@ def test_stop_job_button_stops_only_its_own_job(tmp_path):
     assert m.stop_by_person(1, mine.id) is None  # already stopped
     note = m.take_unseen(1)
     assert "stopped background job" in note and mine.id in note and m.take_unseen(1) == ""
+
+
+@pytest.mark.parametrize("command", [
+    "ls -la", "cat notes.md | head -20", "grep -rn TODO . | wc -l", "cd repo && git status",
+    "git -C repo log --oneline -5", "git diff HEAD~1", "gh pr view 3 --json title",
+    "gh run list -L 5", "gh api repos/o/r/pulls", "find . -name '*.py'", "jq .name package.json",
+])
+def test_read_only_allows_reading_commands(command):
+    from assistant.readonly import is_read_only_command
+    assert is_read_only_command(command)
+
+
+@pytest.mark.parametrize("command", [
+    "echo hi > notes.md", "cat a >> b", "rm -rf repo", "touch x", "mkdir d", "mv a b", "cp a b",
+    "sed -i s/a/b/ f", "python3 script.py", "pip install x", "npm test", "curl -X POST https://x",
+    "git commit -m x", "git checkout main", "git push origin feat", "git pull", "git stash",
+    "git branch new", "gh pr create --fill", "gh pr merge 3", "gh issue comment 5 -b hi",
+    "gh api -X DELETE repos/o/r", "gh api repos/o/r/issues -f title=x", "find . -delete",
+    "find . -exec rm {} +", "ls; rm x", "cat $(rm x)", "cat `rm x`", "ls & rm x", "ls | xargs rm",
+    "ls | tee out.txt", "git log --output=x", "echo 'unterminated",
+])
+def test_read_only_refuses_anything_that_could_write(command):
+    from assistant.readonly import is_read_only_command
+    assert not is_read_only_command(command)
+
+
+def test_read_only_mode(tmp_path):
+    from assistant import memory, readonly
+    from assistant.approvals import build_hooks
+    # Tools: reads pass, writes and unknown tools are refused.
+    for name in ("Read", "Grep", "WebSearch", "mcp__memory__memory_read", "mcp__drive__drive_read"):
+        assert readonly.deny_reason(name, {}) is None
+    for name in ("Write", "Edit", "NotebookEdit", "mcp__memory__memory_append",
+                 "mcp__memory__memory_delete", "mcp__jobs__job_start", "SomeFutureTool"):
+        assert "read-only" in readonly.deny_reason(name, {})
+
+    # The hook refuses without asking the person.
+    asked = []
+
+    async def approve(label, detail):
+        asked.append(label)
+        return True
+
+    hook = build_hooks(approve, allow_pr_creation=True, read_only=True)["PreToolUse"][0].hooks[0]
+    run = asyncio.run
+    for tool_input in ({"command": "git push origin feat"}, {"command": "gh pr create --fill"}, {"command": "touch x"}):
+        out = run(hook({"tool_name": "Bash", "tool_input": tool_input}, "id", None))
+        assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert run(hook({"tool_name": "Bash", "tool_input": {"command": "git status"}}, "id", None)) == {}
+    assert run(hook({"tool_name": "Write", "tool_input": {}}, "id", None))["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert asked == []
+
+    # Memory offers only its reading tools.
+    captured = []
+    orig = memory.create_sdk_mcp_server
+    memory.create_sdk_mcp_server = lambda name, tools=None: captured.append([t.name for t in tools])
+    try:
+        memory.build_server(MemoryStore(FakeS3(), "b"), read_only=True)
+        memory.build_server(MemoryStore(FakeS3(), "b"))
+    finally:
+        memory.create_sdk_mcp_server = orig
+    assert captured[0] == ["memory_list", "memory_read"] and "memory_write" in captured[1]
+
+    # Sessions: the file is never rewritten; saved conversations are forked.
+    p = tmp_path / "sessions.json"
+    p.write_text('{"1": {"id": "saved", "total_usd": 1.0}}')
+    before = p.read_text()
+    m = SessionMap(p, read_only=True)
+    assert m.must_fork(m.get(1)) and not m.must_fork(None)
+    m.set(1, Session("forked-copy"))
+    m.set(2, Session("new"))
+    assert not m.must_fork(m.get(1)) and not m.must_fork(m.get(2))
+    m.clear(2)
+    assert p.read_text() == before and SessionMap(p).get(1) == Session("saved", 1.0)
+    assert not SessionMap(p).must_fork(Session("saved"))  # normal mode never forks
+
+    # Drive saves nothing.
+    from assistant.drive import Drive
+    assert "read-only mode cannot save" in Drive(FakeDriveHTTP(), None).read("pdf1")
+
+
+def test_read_only_bot_refuses_to_close_a_conversation(tmp_path):
+    from assistant.bot import Bot, READ_ONLY_NOTE
+
+    class Channel:
+        id = 1
+        sent = []
+
+        async def send(self, text):
+            self.sent.append(text)
+
+    p = tmp_path / "sessions.json"
+    p.write_text('{"1": {"id": "11111111-1111-4111-8111-111111111111"}}')
+    bot = Bot.__new__(Bot)
+    bot._cfg = type("Cfg", (), {"read_only": True})()
+    bot._sessions = SessionMap(p, read_only=True)
+    channel = Channel()
+    asyncio.run(bot.close_conversation(channel))
+    assert channel.sent == [READ_ONLY_NOTE] and bot._sessions.get(1) is not None

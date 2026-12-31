@@ -15,7 +15,7 @@ from claude_agent_sdk import (
 )
 
 from .approvals import Approver, build_hooks
-from . import drive
+from . import drive, readonly
 from .memory import INDEX_KEY, MemoryStore, build_server
 from .sessions import Session
 
@@ -104,9 +104,10 @@ class Agent:
     def __init__(self, cfg, store: MemoryStore):
         self._cfg = cfg
         self._store = store
-        self._servers = {"memory": build_server(store)}
+        self._servers = {"memory": build_server(store, cfg.read_only)}
         if cfg.google_service_account:
-            files = drive.Drive.from_key(cfg.google_service_account, cfg.workspace / "drive")
+            downloads = None if cfg.read_only else cfg.workspace / "drive"
+            files = drive.Drive.from_key(cfg.google_service_account, downloads)
             self._servers["drive"] = drive.build_server(files)
         # Set by the Discord side: builds the job tools for one conversation.
         self.job_server = None
@@ -114,7 +115,7 @@ class Agent:
 
     async def _options(
         self, session_id: str | None, approve: Approver,
-        channel_id: int | None = None, model: str | None = None,
+        channel_id: int | None = None, model: str | None = None, fork: bool = False,
     ) -> ClaudeAgentOptions:
         index = await asyncio.to_thread(self._store.read, INDEX_KEY)
         servers = dict(self._servers)
@@ -129,27 +130,33 @@ class Agent:
                     f"You are running commit {self._cfg.version} of "
                     "https://github.com/msmania/true-assistant.\n"
                     f"\n# Current index.md\n{index or '(empty: no memory files yet)'}"
+                    + (f"\n\n# Read-only mode\n{readonly.REASON}" if self._cfg.read_only else "")
                 ),
             },
             mcp_servers=servers,
             # No permission prompts inside the workspace; remote writes are held
             # by the PreToolUse hook until the person approves them.
             permission_mode="bypassPermissions",
-            hooks=build_hooks(approve, self._cfg.allow_pr_creation),
+            hooks=build_hooks(approve, self._cfg.allow_pr_creation, self._cfg.read_only),
             cwd=self._cfg.workspace,
             model=model or self._cfg.model,
             resume=session_id,
+            # Read-only mode continues a saved conversation in a copy, so the
+            # saved transcript is left as it was.
+            fork_session=fork and session_id is not None,
             max_buffer_size=MAX_MESSAGE_BYTES,
         )
 
     async def _run(
         self, prompt: str, session: Session | None, approve: Approver,
-        channel_id: int | None = None, model: str | None = None,
+        channel_id: int | None = None, model: str | None = None, fork: bool = False,
     ) -> Reply:
         result: ResultMessage | None = None
         context: int | None = None
         compacted: tuple[int | None, int | None] | None = None
-        options = await self._options(session.id if session else None, approve, channel_id, model)
+        options = await self._options(
+            session.id if session else None, approve, channel_id, model, fork
+        )
         async for message in query(prompt=prompt, options=options):
             if isinstance(message, ResultMessage):
                 result = message
@@ -184,13 +191,13 @@ class Agent:
 
     async def ask(
         self, prompt: str, session: Session | None, approve: Approver,
-        channel_id: int | None = None, model: str | None = None,
+        channel_id: int | None = None, model: str | None = None, fork: bool = False,
     ) -> Reply:
         """Send one message. Resumes `session` when given; if that transcript
         is gone (expired or lost with the volume), starts a new session.
         `channel_id` gives the turn the job tools for that conversation."""
         try:
-            return await self._run(prompt, session, approve, channel_id, model)
+            return await self._run(prompt, session, approve, channel_id, model, fork)
         except ClaudeSDKError:
             if session is None:
                 raise

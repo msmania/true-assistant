@@ -76,7 +76,7 @@ def _text(text: str, is_error: bool = False) -> dict:
     return {"content": [{"type": "text", "text": text}], "is_error": is_error}
 
 
-def build_server(store: MemoryStore):
+def build_server(store: MemoryStore, read_only: bool = False):
     """Expose the store to the agent as an in-process MCP server."""
 
     async def call(fn, *args):
@@ -130,6 +130,7 @@ def build_server(store: MemoryStore):
             return _text(str(out), True)
         return _text(f"deleted {args['path']}")
 
-    return create_sdk_mcp_server(
-        "memory", tools=[memory_list, memory_read, memory_append, memory_write, memory_delete]
-    )
+    tools = [memory_list, memory_read]
+    if not read_only:
+        tools += [memory_append, memory_write, memory_delete]
+    return create_sdk_mcp_server("memory", tools=tools)

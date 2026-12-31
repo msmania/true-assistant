@@ -13,6 +13,8 @@ A personal agent on the Claude API, reached through a Discord bot.
 
 - **Background jobs:** the bot can watch something (a CI run, a deploy) on a timer while the conversation stays free, either with a shell command and no model call, or with a model-run check. It can also post reminders. A job runs once at a given local time, or repeats at any interval (minutes, daily, weekly) and stops at a deadline unless told to run until stopped. Every check is posted, and the limits are set by the `JOB_*` variables.
 
+- **Read-only mode:** `READ_ONLY=true` lets the bot answer without changing memory, files, GitHub, jobs or saved conversations. It is for trying another `CLAUDE_MODEL` against the real context.
+
 Not yet: tasks scheduled for a clock time, calendar, email.
 
 ## Layout
@@ -25,6 +27,7 @@ Not yet: tasks scheduled for a clock time, calendar, email.
 | `assistant/approvals.py` | Which actions wait for approval, and the hook that holds them |
 | `assistant/drive.py` | Read-only Google Drive tools |
 | `assistant/jobs.py` | Background jobs: the scheduler, the two job kinds and their tools |
+| `assistant/readonly.py` | Read-only mode: which tools and shell commands may run |
 | `assistant/memory.py` | R2 store and the `memory_*` tools |
 | `assistant/sessions.py` | Channel-to-session map and running cost (`sessions.json`) |
 | `assistant/config.py` | Environment variables |
